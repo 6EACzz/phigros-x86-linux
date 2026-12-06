@@ -1,0 +1,41 @@
+# ---- build output ----
+build*/
+guest/build/
+guest/proxy/out/
+guest/proxy/gen/out/
+guest/proxy/gen/tmp/
+guest/proxy/gen/__pycache__/
+guest/proxy/gen/exports/
+*.o
+*.a
+*.so
+*.ppm
+*.png
+*.wav
+*.pcm
+
+# ---- staged runtime (rebuilt by tools/stage_runtime.sh) ----
+/runtime/
+/guest-sysroot/
+/dl/
+/xdg/
+/xdg-*/
+/artifacts/
+/logs/
+/output/
+/phx-data/
+/phx-audio.wav
+gl_smoke.ppm
+*.deb
+*.zip
+*.img
+
+# ---- local scratch ----
+.work/
+.pylib/
+.tmp/
+.tmpbin/
+.probe-io/
+.typemis/
+.exp/
+.touch/
