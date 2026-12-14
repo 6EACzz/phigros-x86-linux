@@ -229,17 +229,19 @@ struct OverlayVulkan::Impl {
   std::vector<VkFramebuffer> framebuffers;
   VkRenderPass render_pass = VK_NULL_HANDLE;
 
-  // --- one frame in flight ---
+  // --- two frames in flight ---
+  static constexpr uint32_t kMaxFrames = 2;
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
-  VkCommandBuffer cmd = VK_NULL_HANDLE;
-  VkFence fence = VK_NULL_HANDLE;
-  bool fence_pending = false;
+  VkCommandBuffer cmds[kMaxFrames] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkFence fences[kMaxFrames] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  bool fence_pending[kMaxFrames] = {false, false};
   // Set when a swapchain rebuild failed: there are no images to draw into, so
   // Present() must return false without touching Vulkan at all.  Resize() (and
   // the caller's "reset" action) is what clears it.
   bool dead = false;
-  VkSemaphore sem_acquire = VK_NULL_HANDLE;
-  VkSemaphore sem_render = VK_NULL_HANDLE;
+  VkSemaphore sem_acquire[kMaxFrames] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkSemaphore sem_render[kMaxFrames] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  uint32_t frame_slot = 0;
 
   // --- pipeline ---
   VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -272,12 +274,32 @@ struct OverlayVulkan::Impl {
   bool ready = false;
   bool visible = false;
   bool dirty = true;
+  bool dirty_full = true;
+  bool dirty_rect_valid = false;
+  int dirty_x0 = 0;
+  int dirty_y0 = 0;
+  int dirty_x1 = 0;
+  int dirty_y1 = 0;
+  bool content_scissor = false;
+  int scissor_x = 0;
+  int scissor_y = 0;
+  int scissor_w = 0;
+  int scissor_h = 0;
   bool suboptimal = false;
   uint32_t acquire_timeouts = 0;
   int64_t last_recover_ns = 0;
   std::string dev_name;
   bool software = false;
   std::string err;
+
+  void WaitPendingFences(uint64_t timeout_ns) {
+    for (uint32_t i = 0; i < kMaxFrames; ++i) {
+      if (fence_pending[i] && fences[i] != VK_NULL_HANDLE) {
+        Vk().WaitForFences(device, 1, &fences[i], VK_TRUE, timeout_ns);
+        fence_pending[i] = false;
+      }
+    }
+  }
 
   static int64_t MonoNs() {
     struct timespec ts{};
@@ -784,11 +806,18 @@ struct OverlayVulkan::Impl {
         std::vector<VkPresentModeKHR> modes(pm_count);
         if (Vk().GetPhysicalDeviceSurfacePresentModesKHR(phys, surface_khr, &pm_count,
                                                          modes.data()) == VK_SUCCESS) {
+          bool have_relaxed = false;
           for (VkPresentModeKHR m : modes) {
             if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
               sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
               break;
             }
+            if (m == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+              have_relaxed = true;
+            }
+          }
+          if (sci.presentMode != VK_PRESENT_MODE_MAILBOX_KHR && have_relaxed) {
+            sci.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
           }
         }
       }
@@ -1269,6 +1298,8 @@ struct OverlayVulkan::Impl {
     tex_linear = linear;
     tex_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     dirty = true;
+    dirty_full = true;
+    dirty_rect_valid = false;
 
     // Point the descriptor at the (possibly new) view/sampler pair.  Sampler
     // objects survive texture recreation, so this is only a view swap.
@@ -1302,10 +1333,27 @@ struct OverlayVulkan::Impl {
     const bool native_1to1 = (src_w == w && src_h == h);
     const size_t src_row_bytes = static_cast<size_t>(src_w) * 4u;
     const size_t dst_row_bytes = static_cast<size_t>(w) * 4u;
+    const bool do_partial = !dirty_full && dirty_rect_valid && native_1to1 &&
+                            tex_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    int px0 = 0, py0 = 0, px1 = w, py1 = h;
+    if (do_partial) {
+      px0 = std::max(0, std::min(dirty_x0, w));
+      py0 = std::max(0, std::min(dirty_y0, h));
+      px1 = std::max(px0, std::min(dirty_x1, w));
+      py1 = std::max(py0, std::min(dirty_y1, h));
+      if (px0 >= px1 || py0 >= py1) return true;
+    }
 
     auto copy_scaled_or_direct = [&](uint8_t* dst, size_t dst_pitch) {
       if (native_1to1) {
-        if (dst_pitch == dst_row_bytes) {
+        if (do_partial) {
+          const size_t span_off = static_cast<size_t>(px0) * 4u;
+          const size_t span_bytes = static_cast<size_t>(px1 - px0) * 4u;
+          for (int y = py0; y < py1; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * dst_pitch + span_off,
+                        pixels + static_cast<size_t>(y) * src_row_bytes + span_off, span_bytes);
+          }
+        } else if (dst_pitch == dst_row_bytes) {
           std::memcpy(dst, pixels, dst_row_bytes * static_cast<size_t>(h));
         } else {
           for (int y = 0; y < h; ++y) {
@@ -1386,15 +1434,16 @@ struct OverlayVulkan::Impl {
                             &to_dst);
 
     VkBufferImageCopy region{};
-    region.bufferOffset = 0;
+    region.bufferOffset = do_partial ? static_cast<VkDeviceSize>(py0) * dst_row_bytes : 0;
     region.bufferRowLength = 0;   // tightly packed: w*4 bytes per row
     region.bufferImageHeight = 0;
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     region.imageSubresource.mipLevel = 0;
     region.imageSubresource.baseArrayLayer = 0;
     region.imageSubresource.layerCount = 1;
-    region.imageOffset = VkOffset3D{0, 0, 0};
-    region.imageExtent = VkExtent3D{static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    region.imageOffset = VkOffset3D{0, do_partial ? py0 : 0, 0};
+    region.imageExtent = VkExtent3D{
+        static_cast<uint32_t>(w), static_cast<uint32_t>(do_partial ? (py1 - py0) : h), 1};
     Vk().CmdCopyBufferToImage(cmd_buf, staging, tex,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
@@ -1466,8 +1515,17 @@ struct OverlayVulkan::Impl {
     Vk().CmdSetViewport(cmd_buf, 0, 1, &viewport);
 
     VkRect2D scissor{};
-    scissor.offset = VkOffset2D{0, 0};
-    scissor.extent = extent;
+    if (content_scissor && scissor_w > 0 && scissor_h > 0) {
+      const int32_t sx0 = std::max<int32_t>(0, std::min<int32_t>(scissor_x, static_cast<int32_t>(extent.width)));
+      const int32_t sy0 = std::max<int32_t>(0, std::min<int32_t>(scissor_y, static_cast<int32_t>(extent.height)));
+      const int32_t sx1 = std::max<int32_t>(sx0, std::min<int32_t>(scissor_x + scissor_w, static_cast<int32_t>(extent.width)));
+      const int32_t sy1 = std::max<int32_t>(sy0, std::min<int32_t>(scissor_y + scissor_h, static_cast<int32_t>(extent.height)));
+      scissor.offset = VkOffset2D{sx0, sy0};
+      scissor.extent = VkExtent2D{static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)};
+    } else {
+      scissor.offset = VkOffset2D{0, 0};
+      scissor.extent = extent;
+    }
     Vk().CmdSetScissor(cmd_buf, 0, 1, &scissor);
 
     Vk().CmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -1487,11 +1545,7 @@ struct OverlayVulkan::Impl {
     // any pending fence has to be retired before the images are dropped.  This
     // is the one place that blocks, and only for a frame that was already
     // submitted.
-    if (fence_pending) {
-      VkResult r = Vk().WaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-      fence_pending = false;
-      if (r != VK_SUCCESS) return FailAfter("vkWaitForFences(recreate)", r, why);
-    }
+    WaitPendingFences(UINT64_MAX);
     DestroySwapchain();
     if (render_pass != VK_NULL_HANDLE) {
       Vk().DestroyRenderPass(device, render_pass, nullptr);
@@ -1511,10 +1565,7 @@ struct OverlayVulkan::Impl {
   }
 
   bool RecreateSurfaceAndSwapchain(std::string* why) {
-    if (fence_pending) {
-      Vk().WaitForFences(device, 1, &fence, VK_TRUE, 200000000ULL);
-      fence_pending = false;
-    }
+    WaitPendingFences(200000000ULL);
     if (Vk().DeviceWaitIdle != nullptr && device != VK_NULL_HANDLE) {
       Vk().DeviceWaitIdle(device);
     }
@@ -1592,8 +1643,8 @@ struct OverlayVulkan::Impl {
       return false;
     }
 
-    // 5. Per-frame synchronisation.  One frame in flight, so one fence and two
-    //    semaphores (image available / render finished).
+    // 5. Per-frame synchronisation: two frames in flight so GPU scanout of frame N
+    //    never stalls recording/presenting frame N+1 at 60 FPS.
     {
       VkCommandPoolCreateInfo pci{};
       pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1609,8 +1660,8 @@ struct OverlayVulkan::Impl {
       ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
       ai.commandPool = cmd_pool;
       ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-      ai.commandBufferCount = 1;
-      r = Vk().AllocateCommandBuffers(device, &ai, &cmd);
+      ai.commandBufferCount = kMaxFrames;
+      r = Vk().AllocateCommandBuffers(device, &ai, cmds);
       if (r != VK_SUCCESS) {
         TeardownWayland();
         TeardownVulkan();
@@ -1621,31 +1672,35 @@ struct OverlayVulkan::Impl {
       fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
       // Created signalled so the very first Present() does not skip.
       fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-      r = Vk().CreateFence(device, &fci, nullptr, &fence);
-      if (r != VK_SUCCESS) {
-        TeardownWayland();
-        TeardownVulkan();
-        return FailAfter("vkCreateFence", r, why);
-      }
-      fence_pending = false;
-
       VkSemaphoreCreateInfo sci{};
       sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-      r = Vk().CreateSemaphore(device, &sci, nullptr, &sem_acquire);
-      if (r != VK_SUCCESS) {
-        TeardownWayland();
-        TeardownVulkan();
-        return FailAfter("vkCreateSemaphore(acquire)", r, why);
+      for (uint32_t i = 0; i < kMaxFrames; ++i) {
+        r = Vk().CreateFence(device, &fci, nullptr, &fences[i]);
+        if (r != VK_SUCCESS) {
+          TeardownWayland();
+          TeardownVulkan();
+          return FailAfter("vkCreateFence", r, why);
+        }
+        fence_pending[i] = false;
+        r = Vk().CreateSemaphore(device, &sci, nullptr, &sem_acquire[i]);
+        if (r != VK_SUCCESS) {
+          TeardownWayland();
+          TeardownVulkan();
+          return FailAfter("vkCreateSemaphore(acquire)", r, why);
+        }
+        r = Vk().CreateSemaphore(device, &sci, nullptr, &sem_render[i]);
+        if (r != VK_SUCCESS) {
+          TeardownWayland();
+          TeardownVulkan();
+          return FailAfter("vkCreateSemaphore(render)", r, why);
+        }
       }
-      r = Vk().CreateSemaphore(device, &sci, nullptr, &sem_render);
-      if (r != VK_SUCCESS) {
-        TeardownWayland();
-        TeardownVulkan();
-        return FailAfter("vkCreateSemaphore(render)", r, why);
-      }
+      frame_slot = 0;
     }
 
     dirty = true;
+    dirty_full = true;
+    dirty_rect_valid = false;
     visible = false;
     ready = true;
     Log("ready (%dx%d logical, %dx%d buffer, scale %d); surface created, "
@@ -1660,24 +1715,26 @@ struct OverlayVulkan::Impl {
       // first so the GPU is not still reading an object we are about to free.
       if (Vk().DeviceWaitIdle != nullptr) Vk().DeviceWaitIdle(device);
 
-      if (sem_render != VK_NULL_HANDLE) {
-        Vk().DestroySemaphore(device, sem_render, nullptr);
-        sem_render = VK_NULL_HANDLE;
+      for (uint32_t i = 0; i < kMaxFrames; ++i) {
+        if (sem_render[i] != VK_NULL_HANDLE) {
+          Vk().DestroySemaphore(device, sem_render[i], nullptr);
+          sem_render[i] = VK_NULL_HANDLE;
+        }
+        if (sem_acquire[i] != VK_NULL_HANDLE) {
+          Vk().DestroySemaphore(device, sem_acquire[i], nullptr);
+          sem_acquire[i] = VK_NULL_HANDLE;
+        }
+        if (fences[i] != VK_NULL_HANDLE) {
+          Vk().DestroyFence(device, fences[i], nullptr);
+          fences[i] = VK_NULL_HANDLE;
+        }
+        fence_pending[i] = false;
+        cmds[i] = VK_NULL_HANDLE;
       }
-      if (sem_acquire != VK_NULL_HANDLE) {
-        Vk().DestroySemaphore(device, sem_acquire, nullptr);
-        sem_acquire = VK_NULL_HANDLE;
-      }
-      if (fence != VK_NULL_HANDLE) {
-        Vk().DestroyFence(device, fence, nullptr);
-        fence = VK_NULL_HANDLE;
-      }
-      fence_pending = false;
       if (cmd_pool != VK_NULL_HANDLE) {
-        // Frees the command buffer allocated from it too.
+        // Frees the command buffers allocated from it too.
         Vk().DestroyCommandPool(device, cmd_pool, nullptr);
         cmd_pool = VK_NULL_HANDLE;
-        cmd = VK_NULL_HANDLE;
       }
 
       DestroyTexture();
@@ -1793,22 +1850,39 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     }
     d.dead = false;
     d.dirty = true;
+    d.dirty_full = true;
+    d.dirty_rect_valid = false;
   }
 
-  // A frame already in flight: skip rather than stall the game's frame.
-  if (d.fence_pending) {
-    VkResult r = Vk().WaitForFences(d.device, 1, &d.fence, VK_TRUE, 0);
+  const uint32_t slot = d.frame_slot;
+  const uint32_t prev_slot = 1u - slot;
+
+  // Retire this slot's prior frame before touching its command buffer/semaphores.
+  if (d.fence_pending[slot]) {
+    VkResult r = Vk().WaitForFences(d.device, 1, &d.fences[slot], VK_TRUE, 12000000ULL);
     if (r == VK_TIMEOUT) return false;
     if (r != VK_SUCCESS) {
       d.err = "Present: vkWaitForFences failed";
       return false;
     }
-    d.fence_pending = false;
+    d.fence_pending[slot] = false;
+  }
+
+  // If the texture will be re-uploaded, ensure the previous slot finished reading it
+  // BEFORE AcquireNextImageKHR so we never orphan an acquired swapchain image.
+  if (d.dirty && d.fence_pending[prev_slot]) {
+    VkResult r = Vk().WaitForFences(d.device, 1, &d.fences[prev_slot], VK_TRUE, 12000000ULL);
+    if (r == VK_TIMEOUT) return false;
+    if (r != VK_SUCCESS) {
+      d.err = "Present: vkWaitForFences(prev) failed";
+      return false;
+    }
+    d.fence_pending[prev_slot] = false;
   }
 
   uint32_t image_index = 0;
-  VkResult r = Vk().AcquireNextImageKHR(d.device, d.swapchain, 0, d.sem_acquire,
-                                        VK_NULL_HANDLE, &image_index);
+  VkResult r = Vk().AcquireNextImageKHR(d.device, d.swapchain, 12000000ULL,
+                                        d.sem_acquire[slot], VK_NULL_HANDLE, &image_index);
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
     d.acquire_timeouts = 0;
     Log("acquire: VK_ERROR_OUT_OF_DATE_KHR, rebuilding the swapchain");
@@ -1819,6 +1893,7 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
       Log("swapchain rebuild failed: %s", why.c_str());
     } else {
       d.dirty = true;
+      d.dirty_full = true;
     }
     return false;
   }
@@ -1832,12 +1907,13 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
       Log("surface rebuild failed: %s", why.c_str());
     } else {
       d.dirty = true;
+      d.dirty_full = true;
     }
     return false;
   }
   if (r == VK_TIMEOUT) {
     ++d.acquire_timeouts;
-    if (d.acquire_timeouts >= 30) {
+    if (d.acquire_timeouts >= 120) {
       d.acquire_timeouts = 0;
       Log("acquire: repeated VK_TIMEOUT, rebuilding swapchain");
       std::string why;
@@ -1846,6 +1922,7 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
         d.err = "Present: swapchain rebuild failed: " + why;
       } else {
         d.dirty = true;
+        d.dirty_full = true;
       }
     }
     return false;
@@ -1860,7 +1937,7 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     return false;
   }
 
-  VkResult rf = Vk().ResetFences(d.device, 1, &d.fence);
+  VkResult rf = Vk().ResetFences(d.device, 1, &d.fences[slot]);
   if (rf != VK_SUCCESS) {
     // Without a reset fence the submit below can never be waited on, so bail
     // out before recording anything: the acquired image is simply not shown.
@@ -1868,12 +1945,9 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     return false;
   }
 
-  // vkResetCommandBuffer is only optional in the loader's table (no renderer
-  // needs it strictly, and vkBeginCommandBuffer implicitly resets a buffer that
-  // was never submitted or was already complete).  Guard it so a loader without
-  // the symbol degrades to "the implicit reset" rather than crashing.
+  VkCommandBuffer cmd_buf = d.cmds[slot];
   if (Vk().ResetCommandBuffer != nullptr) {
-    VkResult rr = Vk().ResetCommandBuffer(d.cmd, 0);
+    VkResult rr = Vk().ResetCommandBuffer(cmd_buf, 0);
     if (rr != VK_SUCCESS) {
       d.err = "Present: vkResetCommandBuffer failed";
       return false;
@@ -1882,28 +1956,30 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
   VkCommandBufferBeginInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  VkResult rr = Vk().BeginCommandBuffer(d.cmd, &bi);
+  VkResult rr = Vk().BeginCommandBuffer(cmd_buf, &bi);
   if (rr != VK_SUCCESS) {
     d.err = "Present: vkBeginCommandBuffer failed";
     return false;
   }
 
   if (d.dirty) {
-    if (!d.UploadCanvas(pixels, width, height, d.cmd)) {
+    if (!d.UploadCanvas(pixels, width, height, cmd_buf)) {
       d.err = "Present: canvas upload failed";
-      Vk().EndCommandBuffer(d.cmd);
+      Vk().EndCommandBuffer(cmd_buf);
       return false;
     }
     d.dirty = false;
+    d.dirty_full = false;
+    d.dirty_rect_valid = false;
   }
 
-  if (!d.RecordDraw(d.cmd, image_index)) {
+  if (!d.RecordDraw(cmd_buf, image_index)) {
     d.err = "Present: no framebuffer for the acquired image";
-    Vk().EndCommandBuffer(d.cmd);
+    Vk().EndCommandBuffer(cmd_buf);
     return false;
   }
 
-  rr = Vk().EndCommandBuffer(d.cmd);
+  rr = Vk().EndCommandBuffer(cmd_buf);
   if (rr != VK_SUCCESS) {
     d.err = "Present: vkEndCommandBuffer failed";
     return false;
@@ -1913,28 +1989,30 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
   VkSubmitInfo si{};
   si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   si.waitSemaphoreCount = 1;
-  si.pWaitSemaphores = &d.sem_acquire;
+  si.pWaitSemaphores = &d.sem_acquire[slot];
   si.pWaitDstStageMask = &wait_stage;
   si.commandBufferCount = 1;
-  si.pCommandBuffers = &d.cmd;
+  si.pCommandBuffers = &cmd_buf;
   si.signalSemaphoreCount = 1;
-  si.pSignalSemaphores = &d.sem_render;
+  si.pSignalSemaphores = &d.sem_render[slot];
 
-  rr = Vk().QueueSubmit(d.queue, 1, &si, d.fence);
+  rr = Vk().QueueSubmit(d.queue, 1, &si, d.fences[slot]);
   if (rr != VK_SUCCESS) {
     // The image was acquired and never presented; present a null buffer next
     // time by letting the swapchain be rebuilt, and report the failure.
     d.err = "Present: vkQueueSubmit failed";
-    d.fence_pending = false;
+    d.fence_pending[slot] = false;
     d.dirty = true;
+    d.dirty_full = true;
     return false;
   }
-  d.fence_pending = true;
+  d.fence_pending[slot] = true;
+  d.frame_slot = prev_slot;
 
   VkPresentInfoKHR pi{};
   pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   pi.waitSemaphoreCount = 1;
-  pi.pWaitSemaphores = &d.sem_render;
+  pi.pWaitSemaphores = &d.sem_render[slot];
   pi.swapchainCount = 1;
   pi.pSwapchains = &d.swapchain;
   pi.pImageIndices = &image_index;
@@ -1965,6 +2043,7 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
       Log("swapchain rebuild failed: %s", why.c_str());
     } else {
       d.dirty = true;
+      d.dirty_full = true;
     }
     return false;
   }
@@ -2001,17 +2080,17 @@ bool OverlayVulkan::Resize(int width, int height, int scale, std::string* why) {
 
   // The canvas texture tracks the buffer size, not the logical size.
   if (buffer_changed || size_changed) {
+    d.WaitPendingFences(200000000ULL);
     if (!d.CreateTexture(new_buf_w, new_buf_h, why)) return false;
   }
   d.dirty = true;
+  d.dirty_full = true;
+  d.dirty_rect_valid = false;
   d.dead = false;
   d.acquire_timeouts = 0;
   if (!d.visible) {
     // Hidden overlay has no swapchain attached until SetVisible(true).
-    if (d.fence_pending) {
-      Vk().WaitForFences(d.device, 1, &d.fence, VK_TRUE, 200000000ULL);
-      d.fence_pending = false;
-    }
+    d.WaitPendingFences(200000000ULL);
     d.DestroySwapchain();
     Log("resized (hidden): %dx%d logical, %dx%d buffer, scale %d", width, height, new_buf_w,
         new_buf_h, new_scale);
@@ -2032,6 +2111,49 @@ void OverlayVulkan::MarkDirty() {
   Impl& d = *impl_;
   std::lock_guard<std::mutex> lock(d.mu);
   d.dirty = true;
+  d.dirty_full = true;
+  d.dirty_rect_valid = false;
+}
+
+void OverlayVulkan::MarkDirtyRect(int x, int y, int w, int h) {
+  Impl& d = *impl_;
+  std::lock_guard<std::mutex> lock(d.mu);
+  d.dirty = true;
+  if (d.dirty_full) return;
+  const int x0 = std::max(0, x);
+  const int y0 = std::max(0, y);
+  const int x1 = std::max(x0, x + w);
+  const int y1 = std::max(y0, y + h);
+  if (!d.dirty_rect_valid) {
+    d.dirty_x0 = x0;
+    d.dirty_y0 = y0;
+    d.dirty_x1 = x1;
+    d.dirty_y1 = y1;
+    d.dirty_rect_valid = true;
+  } else {
+    d.dirty_x0 = std::min(d.dirty_x0, x0);
+    d.dirty_y0 = std::min(d.dirty_y0, y0);
+    d.dirty_x1 = std::max(d.dirty_x1, x1);
+    d.dirty_y1 = std::max(d.dirty_y1, y1);
+  }
+}
+
+void OverlayVulkan::SetContentRect(int x, int y, int w, int h) {
+  Impl& d = *impl_;
+  std::lock_guard<std::mutex> lock(d.mu);
+  if (w > 0 && h > 0) {
+    d.content_scissor = true;
+    d.scissor_x = x;
+    d.scissor_y = y;
+    d.scissor_w = w;
+    d.scissor_h = h;
+  } else {
+    d.content_scissor = false;
+    d.scissor_x = 0;
+    d.scissor_y = 0;
+    d.scissor_w = 0;
+    d.scissor_h = 0;
+  }
 }
 
 void OverlayVulkan::SetVisible(bool visible) {
@@ -2046,10 +2168,7 @@ void OverlayVulkan::SetVisible(bool visible) {
     // d.surface before the compositor unmaps it.  Without this, toggling the
     // overlay repeatedly can exhaust swapchain images or wedge WSI on unmapped
     // wl_surface.frame callbacks.
-    if (d.fence_pending) {
-      Vk().WaitForFences(d.device, 1, &d.fence, VK_TRUE, 200000000ULL);
-      d.fence_pending = false;
-    }
+    d.WaitPendingFences(200000000ULL);
     if (Vk().DeviceWaitIdle != nullptr && d.device != VK_NULL_HANDLE) {
       Vk().DeviceWaitIdle(d.device);
     }
@@ -2060,11 +2179,15 @@ void OverlayVulkan::SetVisible(bool visible) {
       wl_display_flush(d.display);
     }
     d.dirty = true;
+    d.dirty_full = true;
+    d.dirty_rect_valid = false;
     d.dead = false;
     d.suboptimal = false;
     d.acquire_timeouts = 0;
   } else {
     d.dirty = true;
+    d.dirty_full = true;
+    d.dirty_rect_valid = false;
     d.dead = false;
     d.suboptimal = false;
     d.acquire_timeouts = 0;

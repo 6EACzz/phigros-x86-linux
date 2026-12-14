@@ -55,6 +55,9 @@ class Canvas {
   // is being dragged.
   void Clear(Rgba color);
 
+  // Clears a rectangle directly to transparent zero (for fast partial HUD updates).
+  void ClearRect(int x, int y, int w, int h);
+
   // Filled rectangle, clipped to the canvas.
   void FillRect(int x, int y, int w, int h, Rgba color);
 

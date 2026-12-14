@@ -631,6 +631,22 @@ void Canvas::Clear(Rgba color) {
   std::fill(dst, dst + count, packed);
 }
 
+void Canvas::ClearRect(int x, int y, int w, int h) {
+  if (w <= 0 || h <= 0 || pixels_.empty() || w_ <= 0 || h_ <= 0) return;
+  int64_t x0 = std::max<int64_t>(x, 0);
+  int64_t y0 = std::max<int64_t>(y, 0);
+  int64_t x1 = std::min<int64_t>(static_cast<int64_t>(x) + w, w_);
+  int64_t y1 = std::min<int64_t>(static_cast<int64_t>(y) + h, h_);
+  if (x0 >= x1 || y0 >= y1) return;
+  const size_t row_bytes = static_cast<size_t>(x1 - x0) * 4u;
+  for (int64_t yy = y0; yy < y1; ++yy) {
+    std::memset(&pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
+                          static_cast<size_t>(x0)) *
+                         4u],
+                0, row_bytes);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Rectangles & Shapes
 // ---------------------------------------------------------------------------

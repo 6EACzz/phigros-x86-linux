@@ -134,6 +134,18 @@ struct WindowState {
   bool esc_suppressed_until_release = false;
   HoldAction hold_action = HoldAction::kNone;
   int64_t hold_start_ns = 0;
+  int64_t quit_deadline_ns = 0;
+  int64_t last_esc_cancel_ns = 0;
+  HoldAction last_esc_cancel_action = HoldAction::kNone;
+  int64_t last_esc_cancel_start_ns = 0;
+  bool hud_only_cache_valid = false;
+  int hud_cache_w = 0;
+  int hud_cache_h = 0;
+  int hud_prev_x = 0;
+  int hud_prev_y = 0;
+  int hud_prev_w = 0;
+  int hud_prev_h = 0;
+  int64_t last_hud_draw_ns = 0;
 
   // Dedicated host event/overlay thread so the TAB panel stays responsive and
   // can restart the game even when the guest/render thread is completely wedged.
@@ -976,18 +988,38 @@ void KeyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface*, wl_array* ke
   if (!st) return;
   bool left_ctrl = false;
   bool right_ctrl = false;
+  bool esc_held = false;
   if (keys && keys->data) {
     const auto* k = static_cast<const uint32_t*>(keys->data);
     const size_t n = keys->size / sizeof(uint32_t);
     for (size_t i = 0; i < n; ++i) {
       if (k[i] == kEvdevKeyLeftCtrl) left_ctrl = true;
       if (k[i] == kEvdevKeyRightCtrl) right_ctrl = true;
+      if (k[i] == kEvdevKeyEsc) esc_held = true;
     }
   }
-  std::lock_guard<std::mutex> lock(st->overlay_mu);
-  st->ctrl_left_held = left_ctrl;
-  st->ctrl_right_held = right_ctrl;
-  st->esc_suppressed_until_release = false;
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(st->overlay_mu);
+    st->ctrl_left_held = left_ctrl;
+    st->ctrl_right_held = right_ctrl;
+    st->esc_suppressed_until_release = false;
+    if (esc_held && st->hold_action == HoldAction::kNone &&
+        st->last_esc_cancel_action != HoldAction::kNone) {
+      const int64_t now = MonoNs();
+      const HoldAction want =
+          (left_ctrl || right_ctrl) ? HoldAction::kRestart : HoldAction::kQuit;
+      if (st->last_esc_cancel_action == want && st->last_esc_cancel_start_ns != 0 &&
+          (now - st->last_esc_cancel_ns) <= 80000000LL) {
+        st->hold_action = want;
+        st->hold_start_ns = st->last_esc_cancel_start_ns;
+        st->last_esc_cancel_action = HoldAction::kNone;
+        st->overlay_dirty = true;
+        wake = st->overlay_ok;
+      }
+    }
+  }
+  if (wake) WakeOverlay(st);
 }
 
 void KeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
@@ -1000,6 +1032,9 @@ void KeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
     st->ctrl_right_held = false;
     st->esc_suppressed_until_release = false;
     if (st->hold_action != HoldAction::kNone) {
+      st->last_esc_cancel_ns = MonoNs();
+      st->last_esc_cancel_action = st->hold_action;
+      st->last_esc_cancel_start_ns = st->hold_start_ns;
       st->hold_action = HoldAction::kNone;
       st->hold_start_ns = 0;
       st->overlay_dirty = true;
@@ -1024,19 +1059,13 @@ void KeyboardModifiers(void* data, wl_keyboard*, uint32_t, uint32_t mods_depress
   auto* st = static_cast<WindowState*>(data);
   if (!st) return;
   if (mods_depressed == 0) {
-    bool wake = false;
-    {
-      std::lock_guard<std::mutex> lock(st->overlay_mu);
+    std::lock_guard<std::mutex> lock(st->overlay_mu);
+    // Only clear stale Ctrl when not actively holding Ctrl+Esc; IME/XWayland can
+    // emit transient modifiers(0) packets while physical Ctrl remains depressed.
+    if (st->hold_action != HoldAction::kRestart) {
       st->ctrl_left_held = false;
       st->ctrl_right_held = false;
-      if (st->hold_action == HoldAction::kRestart) {
-        st->hold_action = HoldAction::kNone;
-        st->hold_start_ns = 0;
-        st->overlay_dirty = true;
-        wake = true;
-      }
     }
-    if (wake) WakeOverlay(st);
   }
 }
 void KeyboardRepeatInfo(void*, wl_keyboard*, int32_t, int32_t) {}
@@ -2735,9 +2764,77 @@ void DrawMenuOnOverlay(WindowState* state) {
 }
 
 constexpr int64_t kHoldDurationNs = 3000000000LL;  // 3.0 seconds
+constexpr int64_t kOverlayFrameNs = 16666667LL;  // 60 FPS overlay refresh
+constexpr int64_t kQuitGraceNs = 450000000LL;    // 450 ms hard-exit fallback after quit
+
+struct HoldHudLayout {
+  float s = 1.0f;
+  int card_w = 0;
+  int pad_x = 0;
+  int pad_y = 0;
+  int f_title = 14;
+  int f_time = 13;
+  int f_sub = 10;
+  int lh_title = 0;
+  int line_gap = 0;
+  int box_h = 0;
+  int bar_h = 0;
+  int x0 = 0;
+  int y0 = 0;
+  int bar_y = 0;
+  int sh_off = 0;
+  int sh_pad = 0;
+  int bound_x = 0;
+  int bound_y = 0;
+  int bound_w = 0;
+  int bound_h = 0;
+};
+
+HoldHudLayout ComputeHoldHudLayout(const platform::Canvas& cv) {
+  HoldHudLayout l;
+  const int w = cv.width();
+  const int h = cv.height();
+  if (w <= 0 || h <= 0) return l;
+
+  l.s = std::clamp(static_cast<float>(h) / 720.0f, 0.55f, 4.0f);
+  const float s = l.s;
+  const int margin_x = static_cast<int>(std::lround(36.0f * s));
+  l.card_w = std::clamp(static_cast<int>(std::lround(430.0f * s)), 240,
+                        std::max(240, w - margin_x));
+  l.pad_x = std::max(12, static_cast<int>(std::lround(24.0f * s)));
+  l.pad_y = std::max(10, static_cast<int>(std::lround(18.0f * s)));
+
+  l.f_title = std::max(14, static_cast<int>(std::lround(23.0f * s)));
+  l.f_time = std::max(13, static_cast<int>(std::lround(20.0f * s)));
+  l.f_sub = std::max(10, static_cast<int>(std::lround(14.5f * s)));
+
+  l.lh_title = cv.LineHeight(l.f_title);
+  const int lh_sub = cv.LineHeight(l.f_sub);
+  l.line_gap = std::max(6, static_cast<int>(std::lround(8.0f * s)));
+  l.box_h = l.pad_y * 2 + l.lh_title + l.line_gap + lh_sub;
+  const int bar_gap = std::max(4, static_cast<int>(std::lround(5.0f * s)));
+  l.bar_h = std::max(8, static_cast<int>(std::lround(12.0f * s)));
+  const int total_h = l.box_h + bar_gap + l.bar_h;
+
+  l.x0 = (w - l.card_w) / 2;
+  l.y0 = (h - total_h) / 2;
+  l.bar_y = l.y0 + l.box_h + bar_gap;
+  l.sh_off = std::max(2, static_cast<int>(std::lround(4.0f * s)));
+  l.sh_pad = std::max(4, static_cast<int>(std::lround(8.0f * s)));
+
+  const int bx0 = std::max(0, l.x0 - l.sh_pad);
+  const int by0 = std::max(0, l.y0 - l.sh_pad);
+  const int bx1 = std::min(w, l.x0 + l.card_w + l.sh_pad);
+  const int by1 = std::min(h, l.y0 + total_h + l.sh_pad + l.sh_off);
+  l.bound_x = bx0;
+  l.bound_y = by0;
+  l.bound_w = std::max(0, bx1 - bx0);
+  l.bound_h = std::max(0, by1 - by0);
+  return l;
+}
 
 void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed_ns,
-                          bool clear_canvas) {
+                          bool clear_canvas, const HoldHudLayout* precomputed = nullptr) {
   if (!state || !state->overlay_canvas || action == HoldAction::kNone) return;
   platform::Canvas& cv = *state->overlay_canvas;
   const int w = cv.width();
@@ -2748,32 +2845,26 @@ void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed
     cv.Clear(kRgba(0, 0, 0, 0));
   }
 
-  const float s = std::clamp(static_cast<float>(h) / 720.0f, 0.55f, 4.0f);
-  const int margin_x = static_cast<int>(std::lround(36.0f * s));
-  const int card_w = std::clamp(static_cast<int>(std::lround(430.0f * s)), 240,
-                                std::max(240, w - margin_x));
-  const int pad_x = std::max(12, static_cast<int>(std::lround(24.0f * s)));
-  const int pad_y = std::max(10, static_cast<int>(std::lround(18.0f * s)));
-
-  const int f_title = std::max(14, static_cast<int>(std::lround(23.0f * s)));
-  const int f_time = std::max(13, static_cast<int>(std::lround(20.0f * s)));
-  const int f_sub = std::max(10, static_cast<int>(std::lround(14.5f * s)));
-
-  const int lh_title = cv.LineHeight(f_title);
-  const int lh_sub = cv.LineHeight(f_sub);
-  const int line_gap = std::max(6, static_cast<int>(std::lround(8.0f * s)));
-  const int box_h = pad_y * 2 + lh_title + line_gap + lh_sub;
-  const int bar_gap = std::max(4, static_cast<int>(std::lround(5.0f * s)));
-  const int bar_h = std::max(8, static_cast<int>(std::lround(12.0f * s)));
-  const int total_h = box_h + bar_gap + bar_h;
-
-  const int x0 = (w - card_w) / 2;
-  const int y0 = (h - total_h) / 2;
-  const int bar_y = y0 + box_h + bar_gap;
+  const HoldHudLayout l = precomputed ? *precomputed : ComputeHoldHudLayout(cv);
+  const float s = l.s;
+  const int card_w = l.card_w;
+  const int pad_x = l.pad_x;
+  const int pad_y = l.pad_y;
+  const int f_title = l.f_title;
+  const int f_time = l.f_time;
+  const int f_sub = l.f_sub;
+  const int lh_title = l.lh_title;
+  const int line_gap = l.line_gap;
+  const int box_h = l.box_h;
+  const int bar_h = l.bar_h;
+  const int x0 = l.x0;
+  const int y0 = l.y0;
+  const int bar_y = l.bar_y;
+  const int sh_off = l.sh_off;
+  const int sh_pad = l.sh_pad;
+  const int total_h = (bar_y - y0) + bar_h;
 
   // Rectangular drop shadow behind both the info box and the progress bar below it.
-  const int sh_off = std::max(2, static_cast<int>(std::lround(4.0f * s)));
-  const int sh_pad = std::max(4, static_cast<int>(std::lround(8.0f * s)));
   cv.FillRect(x0 - sh_pad, y0 - sh_pad + sh_off, card_w + 2 * sh_pad,
               total_h + 2 * sh_pad, kRgba(0, 0, 0, 72));
   cv.FillRect(x0 - sh_pad / 2, y0 - sh_pad / 2 + sh_off / 2, card_w + sh_pad,
@@ -2846,12 +2937,15 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   bool dirty = false;
   bool retry = false;
   bool show_perf = false;
+  bool closed = false;
   HoldAction hold_action = HoldAction::kNone;
   HoldAction completed = HoldAction::kNone;
   int64_t hold_elapsed_ns = 0;
+  int64_t quit_deadline_ns = 0;
   uint32_t want_w = 0, want_h = 0;
   int scale = 1;
   int64_t last_perf_ns = 0;
+  int64_t last_hud_ns = 0;
   {
     std::lock_guard<std::mutex> lock(state->overlay_mu);
     open = state->overlay_open;
@@ -2861,22 +2955,35 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     show_perf = phx::GetConfig().show_perf;
     scale = state->scale > 0 ? state->scale : 1;
     last_perf_ns = state->overlay_last_perf_ns;
+    last_hud_ns = state->last_hud_draw_ns;
     hold_action = state->hold_action;
+    quit_deadline_ns = state->quit_deadline_ns;
+    closed = state->closed;
     if (hold_action != HoldAction::kNone) {
       hold_elapsed_ns = std::max<int64_t>(0, now - state->hold_start_ns);
       if (hold_elapsed_ns >= kHoldDurationNs) {
         completed = hold_action;
         state->hold_action = HoldAction::kNone;
         state->hold_start_ns = 0;
+        state->last_esc_cancel_action = HoldAction::kNone;
+        if (completed == HoldAction::kQuit) {
+          state->closed = true;
+          if (state->quit_deadline_ns == 0) {
+            state->quit_deadline_ns = now + kQuitGraceNs;
+          }
+          quit_deadline_ns = state->quit_deadline_ns;
+          closed = true;
+        }
         state->overlay_dirty = true;
         hold_action = HoldAction::kNone;
         dirty = true;
       }
     }
+    const bool exiting_quit = closed && quit_deadline_ns != 0;
     if (resize_pending) {
       want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
       want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
-    } else if (hold_action != HoldAction::kNone) {
+    } else if (hold_action != HoldAction::kNone || exiting_quit) {
       want_w = state->width;
       want_h = state->height;
     } else {
@@ -2885,9 +2992,12 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
   }
 
-  if (completed == HoldAction::kQuit) {
-    state->closed = true;
-  } else if (completed == HoldAction::kRestart) {
+  const bool exiting_quit = closed && quit_deadline_ns != 0;
+  if (exiting_quit && now >= quit_deadline_ns) {
+    std::fprintf(stderr, "[phx] overlay: hold-quit grace period elapsed, exiting\n");
+    ::_exit(0);
+  }
+  if (completed == HoldAction::kRestart) {
     std::string why;
     if (!phx::SaveConfig(&why)) {
       std::fprintf(stderr, "[phx] overlay: could not save before reset: %s\n", why.c_str());
@@ -2895,29 +3005,42 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     ResetGame();
   }
 
-  if (hold_action != HoldAction::kNone) {
+  const bool holding = (hold_action != HoldAction::kNone);
+  const bool show_hold_hud = holding || exiting_quit;
+  int64_t next_target_ns = 0;
+
+  if (show_hold_hud) {
     *want_periodic_tick = true;
-    *next_tick_ms = state->overlay_ok
-                        ? 16
-                        : std::min<int64_t>(
-                              100, std::max<int64_t>(
-                                       5, (kHoldDurationNs - hold_elapsed_ns) / 1000000LL + 1));
+    if (exiting_quit) {
+      next_target_ns = std::min<int64_t>(quit_deadline_ns, now + 50000000LL);
+    }
+    if (!state->overlay_ok) {
+      const int64_t wait_until =
+          holding ? std::min<int64_t>(now + 100000000LL,
+                                      now + std::max<int64_t>(5000000LL,
+                                                              kHoldDurationNs - hold_elapsed_ns))
+                  : quit_deadline_ns;
+      *next_tick_ms = std::max<int64_t>(1, (wait_until - now + 999999LL) / 1000000LL);
+    }
   }
 
   if (!state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
 
-  const bool holding = (hold_action != HoldAction::kNone);
-  const bool should_be_visible = open || resize_pending || holding;
-  if (state->overlay_vk->visible() != should_be_visible) {
-    state->overlay_vk->SetVisible(should_be_visible);
-    if (should_be_visible) dirty = true;
-  }
+  const bool should_be_visible = open || resize_pending || show_hold_hud;
   if (!should_be_visible) {
+    if (state->overlay_vk->visible()) {
+      state->overlay_vk->SetVisible(false);
+    }
+    state->overlay_vk->SetContentRect(0, 0, 0, 0);
     std::lock_guard<std::mutex> lock(state->overlay_mu);
     state->overlay_retry_present = false;
+    state->hud_only_cache_valid = false;
+    state->last_hud_draw_ns = 0;
     return;
   }
 
+  // Resize BEFORE SetVisible(true) so transitioning from hidden -> visible builds
+  // the swapchain once at the target size instead of building and discarding the old size.
   if (want_w > 0 && want_h > 0 &&
       (static_cast<int>(want_w) != state->overlay_vk->width() ||
        static_cast<int>(want_h) != state->overlay_vk->height() ||
@@ -2927,10 +3050,22 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       state->overlay_canvas->Resize(static_cast<int>(want_w) * scale,
                                     static_cast<int>(want_h) * scale);
       dirty = true;
+      std::lock_guard<std::mutex> lock(state->overlay_mu);
+      state->hud_only_cache_valid = false;
+      state->last_hud_draw_ns = 0;
+      last_hud_ns = 0;
     }
   }
+  if (!state->overlay_vk->visible()) {
+    state->overlay_vk->SetVisible(true);
+    dirty = true;
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    state->hud_only_cache_valid = false;
+    state->last_hud_draw_ns = 0;
+    last_hud_ns = 0;
+  }
 
-  constexpr int64_t kPerfPeriodNs = 250 * 1000 * 1000LL;  // 4 Hz stats refresh
+  constexpr int64_t kPerfPeriodNs = kOverlayFrameNs;  // 60 Hz overlay refresh when active
   bool perf_tick = false;
   if (open && !resize_pending) {
     const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
@@ -2943,34 +3078,119 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     if (show_perf) {
       *want_periodic_tick = true;
       const int64_t elapsed = now - last_perf_ns;
-      if (elapsed >= kPerfPeriodNs) {
+      if (last_perf_ns == 0 || elapsed >= kPerfPeriodNs - 1000000LL) {
         perf_tick = true;
-        *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, 250) : 250;
+        const int64_t base = (last_perf_ns == 0 || elapsed >= 2 * kPerfPeriodNs)
+                                 ? now
+                                 : (last_perf_ns + kPerfPeriodNs);
+        const int64_t target = base + kPerfPeriodNs;
+        next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
       } else {
-        const int64_t wait_ms = std::max<int64_t>(16, (kPerfPeriodNs - elapsed) / 1000000LL);
-        *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, wait_ms) : wait_ms;
+        const int64_t target = last_perf_ns + kPerfPeriodNs;
+        next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
       }
     } else if (first_frame && !stalled) {
       // Check lazily once per 500ms if the game stalls while Perf HUD is hidden.
       *want_periodic_tick = true;
-      *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, 500) : 500;
+      const int64_t target = now + 500000000LL;
+      next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
     }
   }
 
-  if (dirty || perf_tick || holding) {
-    if (resize_pending) {
-      DrawResizePreviewOnOverlay(state);
-    } else if (open) {
-      DrawMenuOnOverlay(state);
+  bool hud_tick = false;
+  if (holding) {
+    const int64_t elapsed = now - last_hud_ns;
+    if (last_hud_ns == 0 || elapsed >= kOverlayFrameNs - 1000000LL) {
+      hud_tick = true;
+      const int64_t base = (last_hud_ns == 0 || elapsed >= 2 * kOverlayFrameNs)
+                               ? now
+                               : (last_hud_ns + kOverlayFrameNs);
+      const int64_t target = base + kOverlayFrameNs;
+      next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
+    } else {
+      const int64_t target = last_hud_ns + kOverlayFrameNs;
+      next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
     }
-    if (holding) {
-      DrawHoldHudOnOverlay(state, hold_action, hold_elapsed_ns, !open && !resize_pending);
+  }
+
+  const bool should_draw = dirty || perf_tick || hud_tick;
+  if (should_draw) {
+    const bool hud_only = show_hold_hud && !open && !resize_pending;
+    if (hud_only) {
+      platform::Canvas& cv = *state->overlay_canvas;
+      const HoldHudLayout lay = ComputeHoldHudLayout(cv);
+      const HoldAction hud_act = holding ? hold_action : HoldAction::kQuit;
+      const int64_t hud_el = holding ? hold_elapsed_ns : kHoldDurationNs;
+      bool can_partial = false;
+      int px = 0, py = 0, pw = 0, ph = 0;
+      {
+        std::lock_guard<std::mutex> lock(state->overlay_mu);
+        can_partial = state->hud_only_cache_valid &&
+                      state->hud_cache_w == cv.width() &&
+                      state->hud_cache_h == cv.height() &&
+                      state->hud_prev_w > 0 && state->hud_prev_h > 0;
+        px = state->hud_prev_x;
+        py = state->hud_prev_y;
+        pw = state->hud_prev_w;
+        ph = state->hud_prev_h;
+      }
+      if (can_partial) {
+        cv.ClearRect(px, py, pw, ph);
+        DrawHoldHudOnOverlay(state, hud_act, hud_el, false, &lay);
+        const int ux0 = std::min(px, lay.bound_x);
+        const int uy0 = std::min(py, lay.bound_y);
+        const int ux1 = std::max(px + pw, lay.bound_x + lay.bound_w);
+        const int uy1 = std::max(py + ph, lay.bound_y + lay.bound_h);
+        state->overlay_vk->MarkDirtyRect(ux0, uy0, ux1 - ux0, uy1 - uy0);
+      } else {
+        DrawHoldHudOnOverlay(state, hud_act, hud_el, true, &lay);
+        state->overlay_vk->MarkDirty();
+      }
+      state->overlay_vk->SetContentRect(lay.bound_x, lay.bound_y, lay.bound_w, lay.bound_h);
+      {
+        std::lock_guard<std::mutex> lock(state->overlay_mu);
+        state->hud_only_cache_valid = true;
+        state->hud_cache_w = cv.width();
+        state->hud_cache_h = cv.height();
+        state->hud_prev_x = lay.bound_x;
+        state->hud_prev_y = lay.bound_y;
+        state->hud_prev_w = lay.bound_w;
+        state->hud_prev_h = lay.bound_h;
+      }
+    } else {
+      {
+        std::lock_guard<std::mutex> lock(state->overlay_mu);
+        state->hud_only_cache_valid = false;
+      }
+      state->overlay_vk->SetContentRect(0, 0, 0, 0);
+      if (resize_pending) {
+        DrawResizePreviewOnOverlay(state);
+      } else if (open) {
+        DrawMenuOnOverlay(state);
+      }
+      if (show_hold_hud) {
+        const HoldAction hud_act = holding ? hold_action : HoldAction::kQuit;
+        const int64_t hud_el = holding ? hold_elapsed_ns : kHoldDurationNs;
+        DrawHoldHudOnOverlay(state, hud_act, hud_el, !open && !resize_pending);
+      }
+      state->overlay_vk->MarkDirty();
     }
-    state->overlay_vk->MarkDirty();
+
     {
       std::lock_guard<std::mutex> lock(state->overlay_mu);
       state->overlay_dirty = false;
-      state->overlay_last_perf_ns = now;
+      if (dirty || perf_tick) {
+        state->overlay_last_perf_ns =
+            (last_perf_ns == 0 || (now - last_perf_ns) >= 2 * kPerfPeriodNs)
+                ? now
+                : (last_perf_ns + kPerfPeriodNs);
+      }
+      if (hud_tick || (show_hold_hud && dirty)) {
+        state->last_hud_draw_ns =
+            (last_hud_ns == 0 || (now - last_hud_ns) >= 2 * kOverlayFrameNs)
+                ? now
+                : (last_hud_ns + kOverlayFrameNs);
+      }
       const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
       const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
       const bool stalled = first_frame && last_swap > 0 && (now - last_swap > 1500000000LL);
@@ -2978,7 +3198,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
   }
 
-  if (dirty || perf_tick || retry || holding) {
+  if (should_draw || retry) {
     platform::Canvas& cv = *state->overlay_canvas;
     const bool presented = state->overlay_vk->Present(cv.pixels(), cv.width(), cv.height());
     int retry_count = 0;
@@ -2992,10 +3212,17 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       *need_quick_retry = true;
       if (retry_count > 5) {
         *want_periodic_tick = true;
-        *next_tick_ms = 32;
+        *next_tick_ms = 16;
         *need_quick_retry = false;
       }
+      return;
     }
+  }
+
+  if (*want_periodic_tick && next_target_ns > 0) {
+    const int64_t after = MonoNs();
+    const int64_t diff_ns = next_target_ns - after;
+    *next_tick_ms = std::clamp<int64_t>((diff_ns + 999999LL) / 1000000LL, 1, 500);
   }
 }
 
@@ -3025,7 +3252,7 @@ void OverlayThreadMain(WindowState* state) {
       ++nfds;
     }
     const int timeout_ms =
-        need_quick_retry ? 4 : (want_periodic_tick ? static_cast<int>(next_tick_ms) : 50);
+        need_quick_retry ? 2 : (want_periodic_tick ? static_cast<int>(next_tick_ms) : 50);
     if (nfds > 0) {
       ::poll(pfds, static_cast<nfds_t>(nfds), timeout_ms);
       if (state->wake_fd >= 0) {
@@ -3243,9 +3470,13 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
       std::lock_guard<std::mutex> lock(state_->overlay_mu);
       const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
       const bool is_open = state_->overlay_open;
+      const int64_t now = MonoNs();
       if (released) {
         state_->esc_suppressed_until_release = false;
         if (state_->hold_action != HoldAction::kNone) {
+          state_->last_esc_cancel_ns = now;
+          state_->last_esc_cancel_action = state_->hold_action;
+          state_->last_esc_cancel_start_ns = state_->hold_start_ns;
           state_->hold_action = HoldAction::kNone;
           state_->hold_start_ns = 0;
           state_->overlay_dirty = true;
@@ -3254,21 +3485,37 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
       } else if (pressed) {
         if (ctrl) {
           state_->esc_suppressed_until_release = false;
-          state_->hold_action = HoldAction::kRestart;
-          state_->hold_start_ns = MonoNs();
-          state_->overlay_dirty = true;
-          wake = state_->overlay_ok;
+          if (state_->hold_action != HoldAction::kRestart || state_->hold_start_ns == 0) {
+            const bool resume_bounce =
+                (state_->last_esc_cancel_action == HoldAction::kRestart &&
+                 state_->last_esc_cancel_start_ns != 0 &&
+                 (now - state_->last_esc_cancel_ns) <= 60000000LL);
+            state_->hold_action = HoldAction::kRestart;
+            state_->hold_start_ns =
+                resume_bounce ? state_->last_esc_cancel_start_ns : now;
+            state_->last_esc_cancel_action = HoldAction::kNone;
+            state_->overlay_dirty = true;
+            wake = state_->overlay_ok;
+          }
         } else if (is_open) {
           state_->esc_suppressed_until_release = true;
           state_->hold_action = HoldAction::kNone;
           state_->hold_start_ns = 0;
+          state_->last_esc_cancel_action = HoldAction::kNone;
           close_menu = true;
-        } else {
-          state_->esc_suppressed_until_release = false;
-          state_->hold_action = HoldAction::kQuit;
-          state_->hold_start_ns = MonoNs();
-          state_->overlay_dirty = true;
-          wake = state_->overlay_ok;
+        } else if (!state_->esc_suppressed_until_release) {
+          if (state_->hold_action != HoldAction::kQuit || state_->hold_start_ns == 0) {
+            const bool resume_bounce =
+                (state_->last_esc_cancel_action == HoldAction::kQuit &&
+                 state_->last_esc_cancel_start_ns != 0 &&
+                 (now - state_->last_esc_cancel_ns) <= 60000000LL);
+            state_->hold_action = HoldAction::kQuit;
+            state_->hold_start_ns =
+                resume_bounce ? state_->last_esc_cancel_start_ns : now;
+            state_->last_esc_cancel_action = HoldAction::kNone;
+            state_->overlay_dirty = true;
+            wake = state_->overlay_ok;
+          }
         }
       }
     }

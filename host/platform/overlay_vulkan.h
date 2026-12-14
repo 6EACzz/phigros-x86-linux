@@ -82,6 +82,14 @@ class OverlayVulkan {
   // The caller sets this whenever it rasterised new content.
   void MarkDirty();
 
+  // Marks only the pixel sub-rectangle [x, x+w) x [y, y+h) (in canvas buffer
+  // pixels) as dirty so partial HUD updates avoid copying the full window.
+  void MarkDirtyRect(int x, int y, int w, int h);
+
+  // Restricts the Vulkan draw scissor to [x, x+w) x [y, y+h) in buffer pixels;
+  // passing w<=0 or h<=0 draws the full swapchain extent.
+  void SetContentRect(int x, int y, int w, int h);
+
   // Shows or hides the overlay.  Hidden means the subsurface is unmapped, so a
   // closed menu costs nothing: no command buffer, no present.
   void SetVisible(bool visible);
