@@ -341,7 +341,11 @@ std::string g_systemLocale="en-US";
  * the adapter used before the launcher could supply the real machine. */
 std::string g_deviceModel="PCE-W40";
 std::string g_deviceManufacturer="HUAWEI";
-std::atomic<int> g_networkType{0};
+/* Default to Wi-Fi/LAN (2) so Unity's Application.internetReachability does not
+ * report NotReachable (0).  With 0, Phigros refuses to skip anti-addiction for
+ * zh-CN/zh-SG and aborts at the title screen with "cannot connect to server"
+ * without ever probing the network.  Overridable via PHX_NETWORK_TYPE=0|1|2. */
+std::atomic<int> g_networkType{2};
 std::mutex g_sdkStateMutex;
 int g_sdkAge=-1,g_sdkRemaining=0;
 std::string g_sdkToken;
@@ -349,7 +353,7 @@ bool g_sdkAllowed=false;
 extern "C" void ReaSetSdkAuthState(int age,int remaining,const char *token,bool allowed){
     std::lock_guard<std::mutex> lock(g_sdkStateMutex);
     g_sdkAllowed=allowed&&token&&*token;
-    g_sdkAge=g_sdkAllowed&&age>=0&&age<=18?age:-1;
+    g_sdkAge=g_sdkAllowed&&age>=0?(age>18?18:age):-1;
     g_sdkRemaining=g_sdkAllowed?std::max(remaining,0):0;
     g_sdkToken=g_sdkAllowed?token:"";
 }
@@ -838,6 +842,8 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
         if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="startActivityIndicator")return nullptr;
         if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="stopActivityIndicator")return nullptr;
         if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="getLaunchURL")return nullptr;
+        if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="isUaaLUseCase")return (void *)(intptr_t)0;
+        if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="hidePreservedContent")return nullptr;
         if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="getNetworkConnectivity")return (void *)(intptr_t)g_networkType.load();
         if(m->cls=="com/unity3d/player/UnityPlayer"&&name=="getNetworkProxySettings"){
             std::lock_guard<std::mutex> lock(g_networkConfigMutex);
@@ -1010,6 +1016,25 @@ void *DispatchObjectCall(FakeObject *obj, MethodRef *m, void *arg0, void *arg1,v
         if (name == "isWideColorGamut") return (void *)(intptr_t)0;
         if (name == "getHdrCapabilities") return NewObject("android/view/Display$HdrCapabilities");
         if (name == "getSupportedHdrTypes") return NewObject("[I");
+        if (name == "getSupportedModes") return NewObject("[Landroid/view/Display$Mode;");
+        if (name == "getPresentationDeadlineNanos") return (void *)(intptr_t)16666667;
+        if (name == "getAppVsyncOffsetNanos") return (void *)(intptr_t)0;
+        if (m->cls == "android/view/InputDevice" && name == "getDeviceIds") return NewObject("[I");
+        if (name == "checkCallingOrSelfPermission" || name == "checkSelfPermission") return (void *)(intptr_t)0;
+        if (obj && obj->cls == "android/content/Context$SystemService") {
+            if (name == "getProperty") {
+                const std::string prop = ArgToString(arg0);
+                if (prop == "android.media.property.OUTPUT_SAMPLE_RATE") return MakeStringObject("48000");
+                if (prop == "android.media.property.OUTPUT_FRAMES_PER_BUFFER") return MakeStringObject("192");
+                return nullptr;
+            }
+            if (name == "getStreamVolume") return (void *)(intptr_t)15;
+            if (name == "getSelectedRoute") return NewObject("android/media/MediaRouter$RouteInfo");
+            if (name == "registerInputDeviceListener") return nullptr;
+        }
+        if (obj && obj->cls == "android/media/MediaRouter$RouteInfo" && name == "getPresentationDisplay") {
+            return NewObject("android/view/Display");
+        }
         if (name == "getRealMetrics") {
             /* DisplayMetrics: width/height live at the start of the object. */
             FakeObject *metrics = (FakeObject *)arg0;
@@ -2299,6 +2324,18 @@ static void ReaLoadSystemTrustRoots(){
           }
           *field.target = buffer;
           Emit("IDENTITY %s = %s", field.name, buffer);
+      }
+      {
+          char netBuf[16] = {};
+          const uint64_t netLen = phx_hc3(PHX_HC_GETENV,
+              (uint64_t)(uintptr_t)"PHX_NETWORK_TYPE",
+              (uint64_t)(uintptr_t)netBuf, (uint64_t)sizeof(netBuf));
+          if (netLen > 0 && netLen < sizeof(netBuf)) {
+              netBuf[netLen] = '\0';
+              if (netBuf[0] >= '0' && netBuf[0] <= '2' && netBuf[1] == '\0') {
+                  ReaSetNetworkType(netBuf[0] - '0');
+              }
+          }
       }
   }
 

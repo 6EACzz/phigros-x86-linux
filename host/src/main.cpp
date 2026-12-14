@@ -236,7 +236,8 @@ int main(int argc, char** argv) {
   // 2. Guest filesystem view.
   SysrootSet(sysroot, data_dir);
   PrepareDataDir(DataDir());
-  if (::access((Sysroot() + "/system/bin/arm64/linker64").c_str(), R_OK) != 0)
+  if (::access((Sysroot() + "/system/bin/linker64").c_str(), R_OK) != 0 &&
+      ::access((Sysroot() + "/system/bin/arm64/linker64").c_str(), R_OK) != 0)
     std::fprintf(stderr, "[phx] warning: no linker64 under %s\n", Sysroot().c_str());
 
   // 2b. Defaults for the guest-visible configuration. The guest asks for these

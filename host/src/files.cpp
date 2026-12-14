@@ -963,6 +963,10 @@ int64_t RemoveGuestPath(const std::string& path, bool directory) {
 }
 
 int64_t MakeGuestDir(const std::string& path, uint32_t mode) {
+  ResolvedPath existing;
+  if (ResolvePath(path, false, existing) == 0 && existing.kind != ResolvedPath::Kind::None) {
+    return -EEXIST_;
+  }
   ResolvedPath parent;
   const std::string dir = ParentGuestPath(path);
   const int64_t err = ResolvePath(dir, true, parent);

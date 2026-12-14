@@ -1438,6 +1438,7 @@ void HostWindow::Destroy() {
 
 uint32_t HostWindow::width() const { return state_ ? state_->width : 0; }
 uint32_t HostWindow::height() const { return state_ ? state_->height : 0; }
+bool HostWindow::IsClosed() const { return !state_ || state_->closed; }
 uint32_t HostWindow::BufferScale() const {
   if (!state_ || state_->scale < 1) return 1;
   return static_cast<uint32_t>(state_->scale);
@@ -1605,11 +1606,8 @@ constexpr Rgba kTextDim = kRgba(140, 152, 166, 255);
 constexpr Rgba kTextAccent = kRgba(96, 216, 236, 255);
 constexpr Rgba kWarn = kRgba(240, 176, 64, 255);
 
-// Languages that actually boot.  zh-CN and zh-SG are deliberately absent: the
-// game treats them as a mainland-China region and never leaves the title
-// screen (see RemapBlockedLocale in config.cpp for the measurements).  zh-TW
-// and zh-HK give a Chinese UI that does boot.
-constexpr const char* kLanguages[] = {"auto", "en-US", "zh-TW", "zh-HK", "ja-JP", "ko-KR"};
+// Supported UI locales.  zh-CN and zh-SG work when guest g_networkType != 0.
+constexpr const char* kLanguages[] = {"auto", "zh-CN", "zh-TW", "zh-HK", "en-US", "ja-JP", "ko-KR"};
 constexpr int kLanguageCount =
     static_cast<int>(sizeof(kLanguages) / sizeof(kLanguages[0]));
 
@@ -2008,7 +2006,14 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
 }
 
 bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
-  if (!state_ || !state_->overlay_ok) return false;
+  if (!state_) return false;
+  // When the panel is closed, Esc requests window close so the player can
+  // exit without reaching for the title bar (as documented in README).
+  if (!state_->overlay_open && keycode == kEvdevKeyEsc) {
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) state_->closed = true;
+    return true;
+  }
+  if (!state_->overlay_ok) return false;
   // TAB toggles regardless of whether the panel is currently showing, and is
   // consumed either way so it never reaches the game.
   if (keycode == kEvdevKeyTab) {
@@ -2227,6 +2232,7 @@ void HostWindow::OverlayPump() {
       case RowKind::kLanguage:
         value = phx::EffectiveLanguage();
         if (cfg.language != "auto") value += "  (fixed)";
+        value += "  (下次启动生效 / next start)";
         break;
     }
     cv.DrawText(pad + 12, ry + 32, value.c_str(), value_colour, 13);
@@ -2523,6 +2529,17 @@ void HostWindowSize(uint64_t* x, Vec128*) {
   x[0] = (static_cast<uint64_t>(window->width()) << 32) | window->height();
 }
 
+// phx.window.closed (i64 win) -> 1 if closed/unknown, 0 if open
+void HostWindowClosed(uint64_t* x, Vec128*) {
+  platform::HostWindow* window = platform::WindowFromToken(x[0]);
+  if (!window) {
+    x[0] = 1;
+    return;
+  }
+  window->Dispatch();
+  x[0] = window->IsClosed() ? 1 : 0;
+}
+
 // phx.window.show (i64 win) -> 0
 void HostWindowShow(uint64_t* x, Vec128*) {
   platform::HostWindow* window = platform::WindowFromToken(x[0]);
@@ -2644,6 +2661,7 @@ void RegisterWindowHostFns() {
   RegisterHostFn("phx.window.create", HostWindowCreate);
   RegisterHostFn("phx.window.destroy", HostWindowDestroy);
   RegisterHostFn("phx.window.size", HostWindowSize);
+  RegisterHostFn("phx.window.closed", HostWindowClosed);
   RegisterHostFn("phx.window.show", HostWindowShow);
   RegisterHostFn("phx.window.swap", HostWindowSwap);
   RegisterHostFn("phx.window.hz", HostWindowHz);

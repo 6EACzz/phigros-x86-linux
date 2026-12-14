@@ -161,6 +161,7 @@ class HostWindow {
   // Pump the Wayland queue once without blocking.  The window layer calls this
   // from SwapBuffers; tests call it to let configuration events land.
   void Dispatch();
+  bool IsClosed() const;
 
   // ---- TAB launcher panel --------------------------------------------------
   // The panel is a wl_subsurface inside this window, drawn with its own Vulkan

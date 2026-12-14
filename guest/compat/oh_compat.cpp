@@ -139,11 +139,13 @@ int ThresholdToOhos(int threshold) {
 // True when a line of this level should be emitted.  Called on the hot path, so
 // the steady state is one atomic increment plus one compare.
 bool ReaGuestLogEnabled(LogLevel level) {
+#if defined(__aarch64__)
   const uint32_t frame = g_levelFrame.fetch_add(1, std::memory_order_relaxed);
   if (frame % kLevelRefreshFrames == 0) {
     const uint64_t host = phx_hc0(PHX_HC_LOG_LEVEL);
     g_guestLogLevel = host > 3 ? 3 : static_cast<int>(host);
   }
+#endif
   // OHOS orders levels by INCREASING severity (DEBUG=3 < INFO=4 < WARN=5 <
   // ERROR=6 < FATAL=7), so the threshold is a floor, not a ceiling: emit when
   // the line is at least as severe as the floor.

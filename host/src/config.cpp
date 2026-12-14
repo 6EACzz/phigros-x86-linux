@@ -92,30 +92,29 @@ std::string LocaleToTag(const std::string& raw) {
   return s;
 }
 
-// Locales the game refuses to boot with.  Phigros derives its server region
-// from the UI language: with a mainland-China tag it shows a first-launch
-// "cannot connect to server" dialog and returns to the title screen forever,
-// without ever issuing a single JNI call or touching the network -- the string
-// is keyed to the locale, not to a real connection failure.  Measured on the
-// current build, same binary and same tap plan:
-//
-//   en-US  SDK_REQUEST=6  reaches the song select
-//   zh-TW  SDK_REQUEST=6  reaches the song select   (Chinese UI)
-//   zh-HK  SDK_REQUEST=6  reaches the song select   (Chinese UI)
-//   zh-CN  SDK_REQUEST=0  stuck on the dialog
-//   zh-SG  SDK_REQUEST=0  stuck on the dialog
-//
-// So a Chinese UI is available, just not under a CN tag.  Remap the blocked
-// tags to zh-TW: the player still gets Chinese, and the game boots.  A bare
-// "zh" is remapped too, because the game treats it as CN and we have no
-// evidence it means anything else here.
-std::string RemapBlockedLocale(const std::string& tag) {
+// Normalizes Chinese locale tags onto forms Unity's Application.systemLanguage
+// recognizes.  libunity.so maps "zh-CN" and "zh-SG" to ChineseSimplified and
+// "zh-TW"/"zh-HK" to ChineseTraditional, while bare "zh" or script tags like
+// "zh-Hans" are not in its table.  Note: zh-CN/zh-SG previously failed at the
+// title screen because guest g_networkType defaulted to 0 (NotReachable), which
+// made Phigros's CheckAntiAddiction refuse to bypass anti-addiction for
+// ChineseSimplified; with g_networkType=2 both Simplified and Traditional boot.
+std::string NormalizeLocaleTag(const std::string& tag) {
   std::string lower;
   lower.reserve(tag.size());
   for (char c : tag) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  if (lower == "zh" || lower == "zh-cn" || lower == "zh-sg" ||
-      lower == "zh-hans" || lower == "zh-hans-cn" || lower == "zh-hans-sg") {
+  if (lower == "zh" || lower == "zh-cn" || lower == "zh-hans" ||
+      lower == "zh-hans-cn" || lower == "zh-chs") {
+    return "zh-CN";
+  }
+  if (lower == "zh-sg" || lower == "zh-hans-sg") {
+    return "zh-SG";
+  }
+  if (lower == "zh-tw" || lower == "zh-hant" || lower == "zh-hant-tw" || lower == "zh-cht") {
     return "zh-TW";
+  }
+  if (lower == "zh-hk" || lower == "zh-hant-hk") {
+    return "zh-HK";
   }
   return tag;
 }
@@ -256,12 +255,12 @@ std::string EffectiveLanguage() {
   const Config& c = GetConfig();
   if (!c.language.empty() && c.language != "auto") {
     const std::string tag = LocaleToTag(c.language);
-    if (!tag.empty()) return RemapBlockedLocale(tag);
+    if (!tag.empty()) return NormalizeLocaleTag(tag);
   }
   // LC_ALL beats LC_MESSAGES beats LANG, matching POSIX.
   for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
     const std::string tag = LocaleToTag(Env(name));
-    if (!tag.empty()) return RemapBlockedLocale(tag);
+    if (!tag.empty()) return NormalizeLocaleTag(tag);
   }
   return "en-US";
 }

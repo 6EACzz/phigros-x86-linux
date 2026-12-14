@@ -339,6 +339,10 @@ extern "C" uint64_t ReaHostWindowToken() { return g_hostToken; }
 /* Poll the host for a resize; called once per frame from the Unity host loop. */
 extern "C" void ReaPlatformPollWindow() {
   if (!g_hostToken) return;
+  if (phx_hc1("phx.window.closed", g_hostToken) == 1) {
+    ReaRequestPlayerExit("window closed");
+    return;
+  }
   uint64_t packed = phx_hc1(PHX_HC_WINDOW_SIZE, g_hostToken);
   /* The host reports LOGICAL units.  Re-read the scale as well: dragging the
    * window to another output can change it, and a buffer sized with a stale

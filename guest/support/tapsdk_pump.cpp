@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -32,6 +33,7 @@ namespace {
 // being played.
 constexpr int kPollEvery = 6;
 int g_pumpIter = 0;
+std::unordered_set<uint32_t> g_persistentIds;
 
 // A bridge request is {"service":..,"method":..,"args":..,...}.  The host needs
 // the method name to decide what to do, and the guest must not hand the host a
@@ -64,6 +66,10 @@ void ReaPumpSdkBridge() {
     std::vector<ReaSdkRequest> batch = ReaSdkTakeRequests();
     for (const ReaSdkRequest &req : batch) {
         const std::string method = ExtractMethod(req.command);
+        if (method == "setAntiAddictionCallback" &&
+            req.command.find("\"onceTime\":false") != std::string::npos) {
+            g_persistentIds.insert(req.id);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0, "TransSdk",
                      "SDK_FORWARD id=%{public}u method=%{public}s bytes=%{public}zu",
                      req.id, method.c_str(), req.command.size());
@@ -93,12 +99,8 @@ void ReaPumpSdkBridge() {
         if (n == 0) break;
         if (n >= sizeof(buffer)) continue;  // truncated: never deliver a partial payload
         buffer[n] = '\0';
-        // `finished` is true for every reply this bridge produces: each request
-        // in the TapTap flow is a single-shot query or a one-shot notification,
-        // and the login callback proxy is released when the login completes.
-        // A persistent-callback design would need the host to say when the
-        // stream ends; none of the observed requests asks for that.
-        if (!ReaSdkReply((uint32_t)id, std::string(buffer, (size_t)n), true)) {
+        const bool persistent = g_persistentIds.count((uint32_t)id) != 0;
+        if (!ReaSdkReply((uint32_t)id, std::string(buffer, (size_t)n), !persistent)) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0, "TransSdk",
                          "SDK_REPLY_REJECTED id=%{public}llu bytes=%{public}llu",
                          (unsigned long long)id, (unsigned long long)n);

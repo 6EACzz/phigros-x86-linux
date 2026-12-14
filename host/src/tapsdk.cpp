@@ -218,7 +218,9 @@ bool SpawnHelperBodyLocked() {
 
   int in_pipe[2];   // host writes -> helper reads
   int out_pipe[2];  // helper writes -> host reads
-  if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
+  // O_CLOEXEC ensures ResetGame()'s execv() does not inherit the pipe and
+  // keep the previous tapsdk_helper.py child alive as an orphan.
+  if (::pipe2(in_pipe, O_CLOEXEC) != 0 || ::pipe2(out_pipe, O_CLOEXEC) != 0) {
     std::fprintf(stderr, "[phx] tapsdk: pipe failed: %s\n", std::strerror(errno));
     g_failed = true;
     return false;

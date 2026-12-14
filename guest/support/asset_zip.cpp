@@ -743,8 +743,15 @@ extern "C" bool ReaConfigureAssetCache(const char *directory) {
   }
   /* The HarmonyOS adapter derived a subdirectory so the cache never shares a
    * directory with unrelated files it has to wipe.  Kept: WipeLocked unlinks
-   * everything in it. */
-  std::string root = std::string(directory) + "/rea-apk-assets";
+   * everything in it.  Avoid doubling the suffix when PHX_ASSET_CACHE already
+   * ends in /rea-apk-assets. */
+  const std::string suffix = "/rea-apk-assets";
+  std::string root(directory);
+  while (root.size() > 1 && root.back() == '/') root.pop_back();
+  if (root.size() < suffix.size() ||
+      root.compare(root.size() - suffix.size(), suffix.size(), suffix) != 0) {
+    root += suffix;
+  }
   if (!MakeDirs(root)) {
     LOGW("APK_ASSET_CACHE unusable dir=%s", root.c_str());
     return false;

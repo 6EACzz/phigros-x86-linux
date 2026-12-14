@@ -131,7 +131,7 @@ void HostNetResolve(uint64_t* x, Vec128*) {
   std::memcpy(p, records.data(), records.size());
 
   char text[INET6_ADDRSTRLEN] = {0};
-  const uint8_t* first = records.data() + 3;  // family, protocol, port, then addr
+  const uint8_t* first = records.data() + 4;  // family (1), protocol (1), port (2), then addr
   ::inet_ntop(records[0] == AF_INET6 ? AF_INET6 : AF_INET, first, text, sizeof text);
   std::fprintf(stderr, "[phx] net.resolve: %s -> %zu record(s), first %s\n", node, count, text);
 

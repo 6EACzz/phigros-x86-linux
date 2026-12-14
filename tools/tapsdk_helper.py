@@ -49,6 +49,7 @@ API_HOSTS = {
     True: "https://open.tapapis.cn",
     False: "https://open.tapapis.com",
 }
+ANTI_HOST = "https://tds-tapsdk.cn.tapapis.com"
 
 # From TDSCommonService.initWithConfig, read out of a real run.  These are the
 # game's own public client credentials, not a user secret.
@@ -93,6 +94,18 @@ _login_error = None
 # onceTime.
 _login_callbacks = []
 
+# Anti-addiction state (used when CheckIfUserInCN triggers AntiAddiction.Auth).
+_anti_callbacks = []
+_anti_user_id = ""
+_anti_use_age_range = True
+_anti_token = ""
+_anti_age = -1
+_anti_remaining = 0
+_anti_session_id = ""
+_anti_gen = 0
+_anti_running = False
+_anti_hb_interval = 60
+
 
 def log(msg):
     """Diagnostics go to stderr; the host reads stdout for the protocol."""
@@ -104,15 +117,20 @@ def log(msg):
 # HTTP.  urllib is enough: one POST, one GET, JSON in and out.
 # --------------------------------------------------------------------------
 
-def http_json(url, data=None, headers=None, timeout=HTTP_TIMEOUT):
+def http_json(url, data=None, headers=None, timeout=HTTP_TIMEOUT, json_body=None):
     """Returns (status, parsed_json_or_text).  Never raises on HTTP errors."""
     body = None
-    if data is not None:
+    content_type = None
+    if json_body is not None:
+        body = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+        content_type = "application/json;charset=UTF-8"
+    elif data is not None:
         body = urllib.parse.urlencode(data).encode()
+        content_type = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, method="POST" if body else "GET")
     req.add_header("Accept", "application/json")
-    if body:
-        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    if content_type:
+        req.add_header("Content-Type", content_type)
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
@@ -614,6 +632,188 @@ def queue_login_callbacks(success):
         len(entries), success, code))
 
 
+def emit_anti_event(code, description, remaining=0):
+    """Queue an AntiAddiction callback event for every registered listener."""
+    with _lock:
+        entries = list(_anti_callbacks)
+    content = json.dumps({
+        "code": code,
+        "extras": {"description": description, "remaining_time": remaining},
+    }, separators=(",", ":"))
+    for rid, req in entries:
+        with _lock:
+            _ready.append((rid, json.dumps(envelope(req, content),
+                                           separators=(",", ":"))))
+    log("queued anti-addiction event code=%d listeners=%d" % (code, len(entries)))
+
+
+def _anti_heartbeat(session_id, user_id, anti_token):
+    uri = "/anti-addiction/v2/heartbeat?" + urllib.parse.urlencode({
+        "client_id": _client_id,
+        "user_identifier": user_id,
+    })
+    status, data = http_json(
+        ANTI_HOST + uri,
+        headers={
+            "X-TAP-Anti-Addiction-Token": anti_token,
+            "Accept-Language": "zh-cn",
+            "User-Agent": "Version=3.30.3&Platform=Android",
+        },
+        json_body={"session_id": session_id},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return None
+    rem = data.get("remain_time")
+    return int(rem) if isinstance(rem, (int, float)) else None
+
+
+def _anti_worker(gen, user_id):
+    global _anti_running, _anti_token, _anti_age, _anti_remaining, _anti_session_id, _anti_hb_interval
+    global _login_state
+    try:
+        with _lock:
+            token = _token
+            login_state = _login_state
+        if not token:
+            if login_state == "none" or login_state == "failed":
+                if not start_device_flow():
+                    emit_anti_event(1000, "TapTap authorization cancelled")
+                    return
+                interval = float(_poll_interval or 2.0)
+                deadline = time.time() + float(_code_lifetime or 300.0)
+                while time.time() < deadline:
+                    with _lock:
+                        if _anti_gen != gen or _login_state != "pending":
+                            return
+                    outcome = poll_token_once()
+                    if outcome == "done":
+                        fetch_profile()
+                        queue_login_callbacks(True)
+                        break
+                    if outcome == "failed":
+                        queue_login_callbacks(False)
+                        emit_anti_event(1000, "TapTap authorization failed")
+                        return
+                    time.sleep(interval)
+                    interval = min(interval * 1.5, 10.0)
+            else:
+                # Login already pending on login_worker; wait for it.
+                deadline = time.time() + 310.0
+                while time.time() < deadline:
+                    with _lock:
+                        if _anti_gen != gen:
+                            return
+                        if _login_state == "done":
+                            break
+                        if _login_state == "failed":
+                            emit_anti_event(1000, "TapTap authorization failed")
+                            return
+                    time.sleep(0.5)
+
+        with _lock:
+            if _anti_gen != gen:
+                return
+            token = _token
+        if not token or not token.get("kid") or not token.get("mac_key") or not _self_test():
+            emit_anti_event(1200, "TapTap token unavailable")
+            return
+
+        uid = user_id or ((_profile or {}).get("openid") or "phx-user")
+        ident_uri = "/real-name/v2/anti-addiction-token-taptap?" + urllib.parse.urlencode({
+            "client_id": _client_id,
+            "user_identifier": uid,
+        })
+        parsed = urllib.parse.urlsplit(ANTI_HOST + ident_uri)
+        status, ident = http_json(ANTI_HOST + ident_uri, headers={
+            "Authorization": mac_authorization(
+                token["kid"], token["mac_key"], "GET", ident_uri,
+                parsed.hostname, "443"),
+            "Accept-Language": "zh-cn",
+            "User-Agent": "AntiAddictionAndroidSDK/3.30.3 phx-run",
+        })
+        if status != 200 or not isinstance(ident, dict) or ident.get("status") != "pass" or not ident.get("anti_addiction_token"):
+            log("anti-addiction identify failed: status=%s" % status)
+            emit_anti_event(1200, "real-name verification incomplete")
+            return
+
+        anti_token = ident["anti_addiction_token"]
+        cfg_uri = "/anti-addiction/v2/get-config-by-token?platform=android&" + urllib.parse.urlencode({
+            "client_id": _client_id,
+            "user_identifier": uid,
+        })
+        status, cfg = http_json(ANTI_HOST + cfg_uri, headers={
+            "X-TAP-Anti-Addiction-Token": anti_token,
+            "Accept-Language": "zh-cn",
+            "User-Agent": "Version=3.30.3&Platform=Android",
+        })
+        if status != 200 or not isinstance(cfg, dict):
+            emit_anti_event(1200, "anti-addiction policy unavailable")
+            return
+
+        rating = cfg.get("content_rating_check") or {}
+        real_name = cfg.get("real_name") or {}
+        policy = cfg.get("anti_addiction") or {}
+        if rating.get("allow") is not True:
+            emit_anti_event(1200, "account not permitted by content rating")
+            return
+
+        raw_age = real_name.get("age_limit")
+        if real_name.get("is_adult") is True and (raw_age is None or raw_age < 18):
+            raw_age = 18
+        age = int(raw_age) if isinstance(raw_age, (int, float)) and raw_age >= 0 else -1
+        if age > 18:
+            age = 18
+        session_id = "".join(random.choice(NONCE_ALPHABET) for _ in range(24))
+        rem = _anti_heartbeat(session_id, uid, anti_token)
+        if rem is None or rem <= 0:
+            emit_anti_event(1050, "remaining playtime exhausted", 0)
+            return
+
+        hb_sec = policy.get("policy_heartbeat_interval") or 60
+        hb_sec = max(5, min(int(hb_sec), 300))
+        with _lock:
+            if _anti_gen != gen:
+                return
+            _anti_token = anti_token
+            _anti_age = age
+            _anti_remaining = rem
+            _anti_session_id = session_id
+            _anti_hb_interval = hb_sec
+            _anti_running = False
+        emit_anti_event(500, "verified", rem)
+
+        while True:
+            time.sleep(hb_sec)
+            with _lock:
+                if _anti_gen != gen or not _anti_token:
+                    return
+            next_rem = _anti_heartbeat(session_id, uid, anti_token)
+            if next_rem is None:
+                emit_anti_event(1200, "heartbeat failed", 0)
+                return
+            with _lock:
+                _anti_remaining = next_rem
+            if next_rem <= 0:
+                emit_anti_event(1050, "remaining playtime exhausted", 0)
+                return
+    finally:
+        with _lock:
+            if _anti_gen == gen:
+                _anti_running = False
+
+
+def start_anti_addiction(user_id):
+    global _anti_gen, _anti_running, _anti_user_id
+    with _lock:
+        if _anti_running:
+            return
+        _anti_gen += 1
+        gen = _anti_gen
+        _anti_running = True
+        _anti_user_id = user_id
+    threading.Thread(target=_anti_worker, args=(gen, user_id), daemon=True).start()
+
+
 # --------------------------------------------------------------------------
 # Request dispatch.
 # --------------------------------------------------------------------------
@@ -657,8 +857,44 @@ def handle(req_id, req):
         return None
 
     # --- calls with no reply ----------------------------------------------
-    if method in ("setXUA", "setUnityVersion", "init", "changeConfig"):
+    if method in ("setXUA", "setUnityVersion", "changeConfig", "enterGame", "leaveGame"):
         return None
+
+    # --- anti-addiction (TapAntiAddictionService) -------------------------
+    if method == "init":
+        if args.get("gameIdentifier"):
+            with _lock:
+                _client_id = args["gameIdentifier"]
+        if "useAgeRange" in args:
+            with _lock:
+                globals()["_anti_use_age_range"] = bool(args["useAgeRange"])
+        return None
+
+    if method == "setAntiAddictionCallback":
+        with _lock:
+            _anti_callbacks.append((req_id, req))
+        log("anti-addiction callback registered (id=%s)" % req_id)
+        return None
+
+    if method in ("startupWithTapTap", "startup"):
+        uid = args.get("startupWithTapTap") or args.get("userIdentifier") or ""
+        start_anti_addiction(uid)
+        return None
+
+    if method == "getCurrentToken":
+        with _lock:
+            tok = _anti_token
+        return envelope(req, json.dumps({"token": tok}, separators=(",", ":")))
+
+    if method == "getCurrentUserAgeLimit":
+        with _lock:
+            age = _anti_age
+        return envelope(req, json.dumps({"ageLimit": age}, separators=(",", ":")))
+
+    if method == "getCurrentUserRemainTime":
+        with _lock:
+            rem = _anti_remaining
+        return envelope(req, json.dumps({"remainTime": rem}, separators=(",", ":")))
 
     # --- the login flow ---------------------------------------------------
     if method == "registerLoginCallback":
@@ -691,6 +927,11 @@ def handle(req_id, req):
             _profile = None
             _login_state = "none"
             _device_code = None
+            globals()["_anti_gen"] += 1
+            globals()["_anti_running"] = False
+            globals()["_anti_token"] = ""
+            globals()["_anti_age"] = -1
+            globals()["_anti_remaining"] = 0
         return None
 
     # --- queries that need a reply ---------------------------------------
