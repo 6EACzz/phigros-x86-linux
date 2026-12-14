@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -272,9 +273,17 @@ struct OverlayVulkan::Impl {
   bool visible = false;
   bool dirty = true;
   bool suboptimal = false;
+  uint32_t acquire_timeouts = 0;
+  int64_t last_recover_ns = 0;
   std::string dev_name;
   bool software = false;
   std::string err;
+
+  static int64_t MonoNs() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+  }
 
   // ---------------------------------------------------------------- helpers
   bool Fail(std::string* why, const std::string& msg) {
@@ -418,6 +427,15 @@ struct OverlayVulkan::Impl {
     // rendering a frame, and it is the only thing the overlay surface ever
     // commits.
     wl_subsurface_set_desync(subsurface);
+    // Keep pointer and touch input on the parent surface: the overlay is strictly
+    // visual, while PanelConsumeInput() performs logical hit-testing.  Leaving
+    // the subsurface input-opaque causes spurious wl_pointer.leave/enter events
+    // and zeroes pointer coordinates whenever the menu opens or closes.
+    wl_region* empty_input = wl_compositor_create_region(compositor);
+    if (empty_input != nullptr) {
+      wl_surface_set_input_region(surface, empty_input);
+      wl_region_destroy(empty_input);
+    }
     if (scale != 1 && wl_surface_get_version(surface) >= 3) {
       wl_surface_set_buffer_scale(surface, scale);
     }
@@ -1492,6 +1510,28 @@ struct OverlayVulkan::Impl {
     return true;
   }
 
+  bool RecreateSurfaceAndSwapchain(std::string* why) {
+    if (fence_pending) {
+      Vk().WaitForFences(device, 1, &fence, VK_TRUE, 200000000ULL);
+      fence_pending = false;
+    }
+    if (Vk().DeviceWaitIdle != nullptr && device != VK_NULL_HANDLE) {
+      Vk().DeviceWaitIdle(device);
+    }
+    DestroySwapchain();
+    if (surface_khr != VK_NULL_HANDLE && Vk().DestroySurfaceKHR != nullptr) {
+      Vk().DestroySurfaceKHR(instance, surface_khr, nullptr);
+      surface_khr = VK_NULL_HANDLE;
+    }
+    VkWaylandSurfaceCreateInfoKHR sci{};
+    sci.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+    sci.display = display;
+    sci.surface = surface;
+    VkResult r = Vk().CreateWaylandSurfaceKHR(instance, &sci, nullptr, &surface_khr);
+    if (r != VK_SUCCESS) return FailAfter("vkCreateWaylandSurfaceKHR(recover)", r, why);
+    return RecreateSwapchain(why);
+  }
+
   // ---------------------------------------------------------------- lifecycle
   bool Init(const OverlayVulkanDesc& desc, std::string* why) {
     std::lock_guard<std::mutex> lock(mu);
@@ -1738,12 +1778,21 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     return false;
   }
   if (!d.visible) return false;
-  if (d.dead) return false;  // a rebuild failed earlier; wait for Resize()
-  if (d.swapchain == VK_NULL_HANDLE || d.framebuffers.empty()) {
-    // Only reachable if a rebuild left us without a chain; do not call into
-    // Vulkan with a null swapchain, that is a hard crash.
-    d.err = "Present: no swapchain";
-    return false;
+  if (d.dead || d.swapchain == VK_NULL_HANDLE || d.framebuffers.empty()) {
+    const int64_t now = Impl::MonoNs();
+    if (d.last_recover_ns != 0 && (now - d.last_recover_ns) < 100000000LL) {
+      return false;
+    }
+    d.last_recover_ns = now;
+    std::string why;
+    if (!d.RecreateSwapchain(&why)) {
+      d.dead = true;
+      d.err = "Present: swapchain rebuild failed: " + why;
+      Log("swapchain rebuild failed: %s", why.c_str());
+      return false;
+    }
+    d.dead = false;
+    d.dirty = true;
   }
 
   // A frame already in flight: skip rather than stall the game's frame.
@@ -1761,18 +1810,47 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
   VkResult r = Vk().AcquireNextImageKHR(d.device, d.swapchain, 0, d.sem_acquire,
                                         VK_NULL_HANDLE, &image_index);
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-    // The surface changed under us.  Rebuild and let the *next* Present draw;
-    // returning false here keeps the contract "true means it was presented".
+    d.acquire_timeouts = 0;
     Log("acquire: VK_ERROR_OUT_OF_DATE_KHR, rebuilding the swapchain");
     std::string why;
     if (!d.RecreateSwapchain(&why)) {
       d.dead = true;
       d.err = "Present: swapchain rebuild failed: " + why;
       Log("swapchain rebuild failed: %s", why.c_str());
+    } else {
+      d.dirty = true;
     }
     return false;
   }
-  if (r == VK_TIMEOUT) return false;  // no free image this frame
+  if (r == VK_ERROR_SURFACE_LOST_KHR) {
+    d.acquire_timeouts = 0;
+    Log("acquire: VK_ERROR_SURFACE_LOST_KHR, recreating surface and swapchain");
+    std::string why;
+    if (!d.RecreateSurfaceAndSwapchain(&why)) {
+      d.dead = true;
+      d.err = "Present: surface rebuild failed: " + why;
+      Log("surface rebuild failed: %s", why.c_str());
+    } else {
+      d.dirty = true;
+    }
+    return false;
+  }
+  if (r == VK_TIMEOUT) {
+    ++d.acquire_timeouts;
+    if (d.acquire_timeouts >= 30) {
+      d.acquire_timeouts = 0;
+      Log("acquire: repeated VK_TIMEOUT, rebuilding swapchain");
+      std::string why;
+      if (!d.RecreateSwapchain(&why)) {
+        d.dead = true;
+        d.err = "Present: swapchain rebuild failed: " + why;
+      } else {
+        d.dirty = true;
+      }
+    }
+    return false;
+  }
+  d.acquire_timeouts = 0;
   if (r == VK_SUBOPTIMAL_KHR) {
     // Treated as success: the image is ours and presenting it is legal.  The
     // swapchain is rebuilt on the next explicit Resize().
@@ -1875,13 +1953,18 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     Log("present: VK_SUBOPTIMAL_KHR (swapchain rebuild deferred to Resize)");
     return true;
   }
-  if (pr == VK_ERROR_OUT_OF_DATE_KHR) {
-    Log("present: VK_ERROR_OUT_OF_DATE_KHR, rebuilding the swapchain");
+  if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
+    Log("present: %s, rebuilding swapchain",
+        pr == VK_ERROR_SURFACE_LOST_KHR ? "VK_ERROR_SURFACE_LOST_KHR" : "VK_ERROR_OUT_OF_DATE_KHR");
     std::string why;
-    if (!d.RecreateSwapchain(&why)) {
+    const bool ok = (pr == VK_ERROR_SURFACE_LOST_KHR) ? d.RecreateSurfaceAndSwapchain(&why)
+                                                      : d.RecreateSwapchain(&why);
+    if (!ok) {
       d.dead = true;
       d.err = "Present: swapchain rebuild failed: " + why;
       Log("swapchain rebuild failed: %s", why.c_str());
+    } else {
+      d.dirty = true;
     }
     return false;
   }
@@ -1920,14 +2003,26 @@ bool OverlayVulkan::Resize(int width, int height, int scale, std::string* why) {
   if (buffer_changed || size_changed) {
     if (!d.CreateTexture(new_buf_w, new_buf_h, why)) return false;
   }
+  d.dirty = true;
+  d.dead = false;
+  d.acquire_timeouts = 0;
+  if (!d.visible) {
+    // Hidden overlay has no swapchain attached until SetVisible(true).
+    if (d.fence_pending) {
+      Vk().WaitForFences(d.device, 1, &d.fence, VK_TRUE, 200000000ULL);
+      d.fence_pending = false;
+    }
+    d.DestroySwapchain();
+    Log("resized (hidden): %dx%d logical, %dx%d buffer, scale %d", width, height, new_buf_w,
+        new_buf_h, new_scale);
+    return true;
+  }
   // RecreateSwapchain() destroys the old images, so whatever the texture holds
   // is still valid but has never been presented at this size: force an upload.
-  d.dirty = true;
   if (!d.RecreateSwapchain(why)) {
     d.dead = true;
     return false;
   }
-  d.dead = false;  // a successful rebuild is also the recovery path
   Log("resized: %dx%d logical, %dx%d buffer, scale %d", width, height, new_buf_w,
       new_buf_h, new_scale);
   return true;
@@ -1945,19 +2040,42 @@ void OverlayVulkan::SetVisible(bool visible) {
   if (!d.ready) return;
   if (d.visible == visible) return;
   d.visible = visible;
-  if (!visible && d.surface != nullptr) {
-    // Unmap by attaching a null buffer and committing: the subsurface vanishes
-    // from the compositor's scene graph and costs nothing while the menu is
-    // closed.  Only the overlay's own surface is committed -- the parent is the
-    // game's to touch.
-    wl_surface_attach(d.surface, nullptr, 0, 0);
-    wl_surface_commit(d.surface);
-    wl_display_flush(d.display);
-    // Content must be re-uploaded after a remap; the next present re-attaches a
-    // real buffer, which re-maps the subsurface.
+  if (!visible) {
+    // Tear down the swapchain cleanly BEFORE detaching the null buffer so
+    // Vulkan WSI cancels any pending frame callbacks and buffer releases on
+    // d.surface before the compositor unmaps it.  Without this, toggling the
+    // overlay repeatedly can exhaust swapchain images or wedge WSI on unmapped
+    // wl_surface.frame callbacks.
+    if (d.fence_pending) {
+      Vk().WaitForFences(d.device, 1, &d.fence, VK_TRUE, 200000000ULL);
+      d.fence_pending = false;
+    }
+    if (Vk().DeviceWaitIdle != nullptr && d.device != VK_NULL_HANDLE) {
+      Vk().DeviceWaitIdle(d.device);
+    }
+    d.DestroySwapchain();
+    if (d.surface != nullptr) {
+      wl_surface_attach(d.surface, nullptr, 0, 0);
+      wl_surface_commit(d.surface);
+      wl_display_flush(d.display);
+    }
     d.dirty = true;
-  } else if (visible) {
+    d.dead = false;
+    d.suboptimal = false;
+    d.acquire_timeouts = 0;
+  } else {
     d.dirty = true;
+    d.dead = false;
+    d.suboptimal = false;
+    d.acquire_timeouts = 0;
+    d.last_recover_ns = 0;
+    if (d.swapchain == VK_NULL_HANDLE) {
+      std::string why;
+      if (!d.RecreateSwapchain(&why)) {
+        d.dead = true;
+        Log("SetVisible(true): swapchain rebuild failed: %s", why.c_str());
+      }
+    }
   }
 }
 

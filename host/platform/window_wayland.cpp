@@ -336,11 +336,8 @@ void MarkOverlayDirty(WindowState* state) {
 }
 
 int32_t BufferTransformForFlip(phx::FlipMode mode) {
-  switch (mode) {
-    case phx::FlipMode::kRotate180: return WL_OUTPUT_TRANSFORM_180;
-    case phx::FlipMode::kFlipVertical: return WL_OUTPUT_TRANSFORM_FLIPPED_180;
-    default: return WL_OUTPUT_TRANSFORM_NORMAL;
-  }
+  return mode == phx::FlipMode::kRotate180 ? WL_OUTPUT_TRANSFORM_180
+                                           : WL_OUTPUT_TRANSFORM_NORMAL;
 }
 
 void ApplyOpaqueRegionFor(WindowState* state, uint32_t width, uint32_t height);
@@ -589,7 +586,7 @@ void SnapToScale(uint32_t* width, uint32_t* height, uint32_t scale) {
 // PHX_WINDOW_HONOUR_CONFIGURE=0 restores the fixed-size behaviour, and
 // PHX_WINDOW_LOCK_ASPECT=1 pins the window to exactly 16:9.
 void HandleOverlayHover(WindowState* state, float norm_x, float norm_y);
-void ClearOverlayHover(WindowState* state);
+void ClearOverlayHover(WindowState* state, bool clear_press = false);
 void ReadLogicalSize(WindowState* state, uint32_t* w, uint32_t* h);
 
 void ToplevelConfigure(void* data, xdg_toplevel*, int32_t width, int32_t height,
@@ -784,9 +781,7 @@ void PointerEnter(void* data, wl_pointer*, uint32_t, wl_surface* surface,
 
 void PointerLeave(void* data, wl_pointer*, uint32_t, wl_surface*) {
   auto* state = static_cast<WindowState*>(data);
-  state->pointer_x = 0;
-  state->pointer_y = 0;
-  ClearOverlayHover(state);
+  ClearOverlayHover(state, true);
   // Leaving the surface while held would otherwise strand a contact down for
   // the rest of the session, since no further button event will arrive.
   if (state->pointer_down) {
@@ -831,8 +826,13 @@ void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t time, uint32_t bu
     CommitPendingResize(state, "pointer release");
   }
 
-  if (!state->input_callback || cur_w == 0 || cur_h == 0) return;
-  if (button != 0x110 /*BTN_LEFT*/) return;
+  if (button != 0x110 /*BTN_LEFT*/ || cur_w == 0 || cur_h == 0) return;
+  if (!state->input_callback) {
+    if (state->window) {
+      state->window->OverlayHandlePointer(state_value ? 0 : 1, x, y);
+    }
+    return;
+  }
   state->pointer_down = state_value != 0;
   // wl_pointer.button state: 1 = pressed, 0 = released.
   state->input_callback(state_value ? 0 : 1, x, y, 0, int64_t(time) * 1000000ll);
@@ -1349,14 +1349,24 @@ int32_t ApplyPendingBufferScale(WindowState* state) {
 //
 // Deliberately outside the anonymous namespace above: this is the definition of
 // the declaration in window.h, so it needs external linkage.
-void ApplyPendingBufferScaleForSwap() {
+namespace {
+
+std::vector<platform::HostWindow*> SnapshotWindows() {
   std::lock_guard<std::mutex> lock(g_mutex);
-  for (auto& entry : g_windows) {
-    platform::HostWindow* window = entry.second;
-    if (!window) continue;
+  std::vector<platform::HostWindow*> out;
+  out.reserve(g_windows.size());
+  for (const auto& entry : g_windows) {
+    if (entry.second) out.push_back(entry.second);
+  }
+  return out;
+}
+
+}  // namespace
+
+void ApplyPendingBufferScaleForSwap() {
+  for (platform::HostWindow* window : SnapshotWindows()) {
     WindowState* state = window->MutableState();
-    if (!state) continue;
-    ApplyPendingSurfaceChangesOnRenderThread(state);
+    if (state) ApplyPendingSurfaceChangesOnRenderThread(state);
   }
 }
 
@@ -1371,10 +1381,8 @@ void OverlayThreadMain(WindowState* state);
 // Called from InputInject(), which is the one place every input source funnels
 // through, so the gate cannot be bypassed by choosing a different backend.
 bool PanelConsumeInput(int32_t action, float norm_x, float norm_y) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  for (auto& entry : g_windows) {
-    platform::HostWindow* window = entry.second;
-    if (window && window->OverlayHandlePointer(action, norm_x, norm_y)) return true;
+  for (platform::HostWindow* window : SnapshotWindows()) {
+    if (window->OverlayHandlePointer(action, norm_x, norm_y)) return true;
   }
   return false;
 }
@@ -1385,10 +1393,7 @@ bool PanelConsumeInput(int32_t action, float norm_x, float norm_y) {
 // only updates frame timing stats (zero CPU rasterization or Vulkan work on
 // the game's render thread).
 void PumpOverlayForSwap() {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  for (auto& entry : g_windows) {
-    platform::HostWindow* window = entry.second;
-    if (!window) continue;
+  for (platform::HostWindow* window : SnapshotWindows()) {
     WindowState* st = window->MutableState();
     const bool was_first = st && st->first_frame_atomic.load(std::memory_order_relaxed);
     window->NoteFramePresented();
@@ -1801,7 +1806,7 @@ struct MenuRow {
 };
 
 constexpr MenuRow kMenuRows[] = {
-    {RowKind::kFlipMode, "画面与触控翻转", "PC 转板模式 · 即时生效"},
+    {RowKind::kFlipMode, "画面与触控翻转", "180° 转板 · 即时生效"},
     {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率与设备"},
     {RowKind::kLogLevel, "日志级别", "LOG LEVEL · 运行日志"},
     {RowKind::kRenderDevice, "渲染设备", "RENDERER · 下次启动生效"},
@@ -1982,9 +1987,8 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
 
   switch (row.kind) {
     case RowKind::kFlipMode: {
-      const int cur = static_cast<int>(cfg.flip_mode);
-      const int next = (cur + (dir >= 0 ? 1 : 2)) % 3;
-      cfg.flip_mode = static_cast<phx::FlipMode>(next);
+      cfg.flip_mode = (cfg.flip_mode == phx::FlipMode::kRotate180) ? phx::FlipMode::kNone
+                                                                   : phx::FlipMode::kRotate180;
       phx::SetActiveFlipMode(cfg.flip_mode);
       if (state) state->transform_dirty.store(true, std::memory_order_release);
       break;
@@ -2116,14 +2120,21 @@ void HandleOverlayHover(WindowState* state, float norm_x, float norm_y) {
   if (changed) WakeOverlay(state);
 }
 
-void ClearOverlayHover(WindowState* state) {
+void ClearOverlayHover(WindowState* state, bool clear_press) {
   if (!state) return;
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(state->overlay_mu);
-    if (state->overlay_hover_row != -1 || state->overlay_hover_close) {
+    if (state->overlay_hover_row != -1 || state->overlay_hover_close ||
+        (clear_press && (state->overlay_press_row != -1 || state->overlay_press_close ||
+                         state->overlay_pointer_captured))) {
       state->overlay_hover_row = -1;
       state->overlay_hover_close = false;
+      if (clear_press) {
+        state->overlay_press_row = -1;
+        state->overlay_press_close = false;
+        state->overlay_pointer_captured = false;
+      }
       state->overlay_dirty = true;
       changed = true;
     }
@@ -2557,11 +2568,6 @@ void DrawMenuOnOverlay(WindowState* state) {
             pill_bg = kRgba(22, 86, 108, 255);
             pill_fg = kTextPrimary;
             pill_border = kPanelEdge;
-          } else if (cfg.flip_mode == phx::FlipMode::kFlipVertical) {
-            pill_text = "上下镜像";
-            pill_bg = kRgba(22, 86, 108, 255);
-            pill_fg = kTextPrimary;
-            pill_border = kPanelEdge;
           } else {
             pill_text = "关闭 OFF";
             pill_fg = kTextDim;
@@ -2839,13 +2845,11 @@ void HostWindow::OverlaySetOpen(bool open) {
     state_->overlay_open = open;
     state_->overlay_press_row = -1;
     state_->overlay_press_close = false;
+    state_->overlay_hover_row = -1;
+    state_->overlay_hover_close = false;
     state_->overlay_pointer_captured = false;
     state_->overlay_dirty = true;
     phx::GetConfig().overlay_open = open;
-    std::string why;
-    if (!phx::SaveConfig(&why)) {
-      std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
-    }
   }
   WakeOverlay(state_);
 }
@@ -2875,6 +2879,12 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
     const int py = static_cast<int>(norm_y * static_cast<float>(state_->height * scale));
     const bool inside_panel = (px >= 0 && px < l.body_w);
 
+    if (action == 0 /*down*/ && !inside_panel) {
+      state_->overlay_pointer_captured = false;
+      state_->overlay_press_row = -1;
+      state_->overlay_press_close = false;
+      return false;
+    }
     if (!inside_panel && !state_->overlay_pointer_captured) {
       return false;
     }
@@ -2889,11 +2899,7 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       state_->overlay_press_row = row;
       state_->overlay_hover_close = hit_close;
       state_->overlay_hover_row = row;
-      if (row >= 0) {
-        phx::GetConfig().overlay_row = row;
-        std::string why;
-        phx::SaveConfig(&why);
-      }
+      if (row >= 0) phx::GetConfig().overlay_row = row;
       state_->overlay_dirty = true;
       should_wake = true;
     } else if (action == 1 /*up*/) {
@@ -2937,6 +2943,33 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
 
 bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   if (!state_) return false;
+  const bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+  const bool pressed_or_repeat = (state == 1 /*PRESSED*/ || state == 2 /*REPEAT*/);
+
+  if (keycode == kEvdevKeyTab) {
+    bool is_ok = false;
+    if (pressed) {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      is_ok = state_->overlay_ok;
+      if (is_ok) {
+        const bool next_open = !state_->overlay_open;
+        state_->overlay_open = next_open;
+        state_->overlay_press_row = -1;
+        state_->overlay_press_close = false;
+        state_->overlay_hover_row = -1;
+        state_->overlay_hover_close = false;
+        state_->overlay_pointer_captured = false;
+        state_->overlay_dirty = true;
+        phx::GetConfig().overlay_open = next_open;
+      }
+    } else {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      is_ok = state_->overlay_ok;
+    }
+    if (is_ok && pressed) WakeOverlay(state_);
+    return is_ok;
+  }
+
   bool is_open = false;
   bool is_ok = false;
   {
@@ -2946,26 +2979,25 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   }
 
   if (!is_open && keycode == kEvdevKeyEsc) {
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) state_->closed = true;
+    if (pressed) state_->closed = true;
     return true;
   }
-  if (!is_ok) return false;
-  if (keycode == kEvdevKeyTab) {
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) OverlaySetOpen(!is_open);
-    return true;
-  }
-  if (!is_open) return false;
-  if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;
+  if (!is_ok || !is_open) return false;
 
   if (keycode == kEvdevKeyEsc) {
-    OverlaySetOpen(false);
+    if (pressed) OverlaySetOpen(false);
     return true;
   }
+
+  const bool is_nav = (keycode == kEvdevKeyUp || keycode == kEvdevKeyDown ||
+                       keycode == kEvdevKeyLeft || keycode == kEvdevKeyRight);
+  if (is_nav ? !pressed_or_repeat : !pressed) return true;
 
   {
     std::lock_guard<std::mutex> lock(state_->overlay_mu);
     phx::Config& cfg = phx::GetConfig();
     const int row = ((cfg.overlay_row % kRowCount) + kRowCount) % kRowCount;
+    bool setting_changed = false;
     switch (keycode) {
       case kEvdevKeyUp:
         cfg.overlay_row = (row + kRowCount - 1) % kRowCount;
@@ -2974,21 +3006,18 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
         cfg.overlay_row = (row + 1) % kRowCount;
         break;
       case kEvdevKeyLeft:
-        ActivateRowLocked(state_, row, -1);
+        setting_changed = ActivateRowLocked(state_, row, -1);
         break;
       case kEvdevKeyRight:
       case kEvdevKeyEnter:
       case kEvdevKeySpace:
-        ActivateRowLocked(state_, row, 1);
+        setting_changed = ActivateRowLocked(state_, row, 1);
         break;
       default:
         return true;
     }
+    (void)setting_changed;
     state_->overlay_dirty = true;
-    std::string why;
-    if (!phx::SaveConfig(&why)) {
-      std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
-    }
   }
   WakeOverlay(state_);
   return true;

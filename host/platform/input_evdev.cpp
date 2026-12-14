@@ -798,11 +798,8 @@ int32_t InputPoll(PhxInputEvent* out, int32_t max_events, int32_t timeout_us) {
 void DeliverToGameOrPanel(PhxInputEvent event) {
   if (event.time_ns == 0) event.time_ns = NowNs();
   if (PanelConsumeInput(event.action, event.x, event.y)) return;
-  const FlipMode flip = phx::ActiveFlipMode();
-  if (flip == FlipMode::kRotate180) {
+  if (phx::ActiveFlipMode() == FlipMode::kRotate180) {
     event.x = 1.0f - event.x;
-    event.y = 1.0f - event.y;
-  } else if (flip == FlipMode::kFlipVertical) {
     event.y = 1.0f - event.y;
   }
   GetQueue().Push(event);

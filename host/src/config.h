@@ -31,7 +31,6 @@ enum class RenderDevice : int {
 enum class FlipMode : int {
   kNone = 0,          // normal orientation
   kRotate180 = 1,     // 180-degree rotation (mobile "转板")
-  kFlipVertical = 2,  // pure vertical flip (top <-> bottom)
 };
 
 struct Config {

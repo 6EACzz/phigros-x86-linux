@@ -186,8 +186,8 @@ void LoadConfig() {
     } else if (key == "overlay_width_percent") {
       c.overlay_width_percent = ParseInt(val, c.overlay_width_percent, 20, 60);
     } else if (key == "flip_mode") {
-      const int n = ParseEnum(val, int(c.flip_mode), 0, 2);
-      c.flip_mode = static_cast<FlipMode>(n);
+      const int n = ParseInt(val, int(c.flip_mode), 0, 180);
+      c.flip_mode = n > 0 ? FlipMode::kRotate180 : FlipMode::kNone;
     }
   }
   SetActiveFlipMode(c.flip_mode);
@@ -262,17 +262,12 @@ std::atomic<int> g_active_flip_mode{0};
 }  // namespace
 
 const char* FlipModeName(FlipMode mode) {
-  switch (mode) {
-    case FlipMode::kRotate180: return "180°";
-    case FlipMode::kFlipVertical: return "FLIP-Y";
-    default: return "OFF";
-  }
+  return mode == FlipMode::kRotate180 ? "180°" : "OFF";
 }
 
 FlipMode ActiveFlipMode() {
   const int v = g_active_flip_mode.load(std::memory_order_acquire);
-  if (v < 0 || v > 2) return FlipMode::kNone;
-  return static_cast<FlipMode>(v);
+  return v != 0 ? FlipMode::kRotate180 : FlipMode::kNone;
 }
 
 void SetActiveFlipMode(FlipMode mode) {
