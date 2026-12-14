@@ -119,7 +119,10 @@ struct WindowState {
   bool overlay_pointer_captured = false;
   bool overlay_dirty = true;
   bool overlay_retry_present = false;
+  int overlay_retry_count = 0;
   int64_t overlay_last_perf_ns = 0;
+  int last_drawn_status = -1;
+  std::string cached_device_model;
 
   // Dedicated host event/overlay thread so the TAB panel stays responsive and
   // can restart the game even when the guest/render thread is completely wedged.
@@ -134,7 +137,6 @@ struct WindowState {
   std::atomic<bool> egl_resize_pending{false};
   uint32_t egl_resize_w = 0;
   uint32_t egl_resize_h = 0;
-  std::atomic<bool> transform_dirty{false};
   std::atomic<int64_t> last_swap_atomic_ns{0};
   std::atomic<bool> first_frame_atomic{false};
   wl_buffer* init_shm_buffer = nullptr;
@@ -335,20 +337,8 @@ void MarkOverlayDirty(WindowState* state) {
   WakeOverlay(state);
 }
 
-int32_t BufferTransformForFlip(phx::FlipMode mode) {
-  return mode == phx::FlipMode::kRotate180 ? WL_OUTPUT_TRANSFORM_180
-                                           : WL_OUTPUT_TRANSFORM_NORMAL;
-}
-
 void ApplyOpaqueRegionFor(WindowState* state, uint32_t width, uint32_t height);
 int32_t ApplyPendingBufferScale(WindowState* state);
-
-void ApplyBufferTransformLocked(WindowState* state) {
-  if (!state || !state->surface) return;
-  if (wl_surface_get_version(state->surface) < 2) return;
-  wl_surface_set_buffer_transform(state->surface,
-                                  BufferTransformForFlip(phx::ActiveFlipMode()));
-}
 
 void QueueEglResize(WindowState* state, uint32_t width, uint32_t height) {
   if (!state || width == 0 || height == 0) return;
@@ -363,8 +353,7 @@ void QueueEglResize(WindowState* state, uint32_t width, uint32_t height) {
 void ApplyPendingSurfaceChangesOnRenderThread(WindowState* state) {
   if (!state) return;
   const bool need_resize = state->egl_resize_pending.exchange(false, std::memory_order_acquire);
-  const bool need_transform = state->transform_dirty.exchange(false, std::memory_order_acquire);
-  if (!need_resize && !state->scale_dirty && !need_transform) return;
+  if (!need_resize && !state->scale_dirty) return;
 
   uint32_t rw = 0;
   uint32_t rh = 0;
@@ -385,9 +374,6 @@ void ApplyPendingSurfaceChangesOnRenderThread(WindowState* state) {
   }
   if (state->scale_dirty) {
     ApplyPendingBufferScale(state);
-  }
-  if (need_transform) {
-    ApplyBufferTransformLocked(state);
   }
 }
 
@@ -1561,9 +1547,6 @@ bool HostWindow::Create(uint32_t width, uint32_t height, const std::string& titl
                width, height, title.c_str(), id_,
                static_cast<unsigned>(wl_compositor_get_version(state_->compositor)));
   ApplyOpaqueRegion(state_);
-  if (phx::ActiveFlipMode() != phx::FlipMode::kNone) {
-    state_->transform_dirty.store(true, std::memory_order_release);
-  }
   // Initialise the Vulkan TAB overlay immediately and start its dedicated
   // thread so the menu can be opened and Reset Game can run at any time, even
   // if the guest freezes before presenting its first frame.
@@ -1698,8 +1681,6 @@ void HostWindow::Show() {
     if (state_->shown) return;
     state_->shown = true;
     ApplyPendingBufferScale(state_);
-    ApplyBufferTransformLocked(state_);
-    state_->transform_dirty.store(false, std::memory_order_release);
     AttachInitialBlackBufferLocked(state_);
     wl_surface_commit(state_->surface);
     wl_display_flush(state_->display);
@@ -1990,7 +1971,7 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
       cfg.flip_mode = (cfg.flip_mode == phx::FlipMode::kRotate180) ? phx::FlipMode::kNone
                                                                    : phx::FlipMode::kRotate180;
       phx::SetActiveFlipMode(cfg.flip_mode);
-      if (state) state->transform_dirty.store(true, std::memory_order_release);
+      (void)state;
       break;
     }
 
@@ -2186,6 +2167,7 @@ void HostWindow::OverlayInitOnce(const char* font_path) {
   canvas->Resize(desc.width * desc.scale, desc.height * desc.scale);
   state_->overlay_canvas = std::move(canvas);
   state_->overlay_vk = std::move(vk);
+  state_->cached_device_model = phx::EffectiveDeviceModel();
   state_->overlay_ok = true;
   state_->overlay_open = phx::GetConfig().overlay_open;
   state_->overlay_dirty = true;
@@ -2587,7 +2569,7 @@ void DrawMenuOnOverlay(WindowState* state) {
                                              : phx::EffectiveLanguage();
           break;
         case RowKind::kReset:
-          pill_text = "立即重启 ↻";
+          pill_text = "立即重启 ▶";
           pill_bg = kRgba(136, 46, 52, 245);
           pill_fg = kTextPrimary;
           pill_border = kDanger;
@@ -2667,7 +2649,10 @@ void DrawMenuOnOverlay(WindowState* state) {
                      state->overlay_vk->is_software() ? kWarn : kTextDim, f_perf);
     my += lh + static_cast<int>(std::lround(6.0f * s));
 
-    std::snprintf(buf1, sizeof buf1, "机型  %s", phx::EffectiveDeviceModel().c_str());
+    const std::string& model = state->cached_device_model.empty()
+                                   ? phx::EffectiveDeviceModel()
+                                   : state->cached_device_model;
+    std::snprintf(buf1, sizeof buf1, "机型  %s", model.c_str());
     DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1, kTextDim,
                      f_perf);
   }
@@ -2739,13 +2724,26 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   constexpr int64_t kPerfPeriodNs = 250 * 1000 * 1000LL;  // 4 Hz stats refresh
   bool perf_tick = false;
   if (open && !resize_pending) {
-    *want_periodic_tick = true;
-    const int64_t elapsed = now - last_perf_ns;
-    if (elapsed >= kPerfPeriodNs) {
-      perf_tick = show_perf || state->first_frame_atomic.load(std::memory_order_relaxed);
-      *next_tick_ms = 250;
-    } else {
-      *next_tick_ms = std::max<int64_t>(10, (kPerfPeriodNs - elapsed) / 1000000LL);
+    const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
+    const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
+    const bool stalled = first_frame && last_swap > 0 && (now - last_swap > 1500000000LL);
+    const int status_code = !first_frame ? 0 : (stalled ? 2 : 1);
+    if (status_code != state->last_drawn_status) {
+      dirty = true;
+    }
+    if (show_perf) {
+      *want_periodic_tick = true;
+      const int64_t elapsed = now - last_perf_ns;
+      if (elapsed >= kPerfPeriodNs) {
+        perf_tick = true;
+        *next_tick_ms = 250;
+      } else {
+        *next_tick_ms = std::max<int64_t>(16, (kPerfPeriodNs - elapsed) / 1000000LL);
+      }
+    } else if (first_frame && !stalled) {
+      // Check lazily once per 500ms if the game stalls while Perf HUD is hidden.
+      *want_periodic_tick = true;
+      *next_tick_ms = 500;
     }
   }
 
@@ -2760,17 +2758,31 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       std::lock_guard<std::mutex> lock(state->overlay_mu);
       state->overlay_dirty = false;
       state->overlay_last_perf_ns = now;
+      const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
+      const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
+      const bool stalled = first_frame && last_swap > 0 && (now - last_swap > 1500000000LL);
+      state->last_drawn_status = !first_frame ? 0 : (stalled ? 2 : 1);
     }
   }
 
   if (dirty || perf_tick || retry) {
     platform::Canvas& cv = *state->overlay_canvas;
     const bool presented = state->overlay_vk->Present(cv.pixels(), cv.width(), cv.height());
+    int retry_count = 0;
     {
       std::lock_guard<std::mutex> lock(state->overlay_mu);
       state->overlay_retry_present = !presented;
+      state->overlay_retry_count = presented ? 0 : (state->overlay_retry_count + 1);
+      retry_count = state->overlay_retry_count;
     }
-    if (!presented) *need_quick_retry = true;
+    if (!presented) {
+      *need_quick_retry = true;
+      if (retry_count > 5) {
+        *want_periodic_tick = true;
+        *next_tick_ms = 32;
+        *need_quick_retry = false;
+      }
+    }
   }
 }
 

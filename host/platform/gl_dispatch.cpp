@@ -68,6 +68,8 @@ void TraceEnter(const char* name, const uint64_t* x);
 void TraceLeave(const char* name, uint64_t result, bool has_result);
 /* Counts one registered entry point; lets startup report the table size. */
 void NoteRegisteredEntryPoint();
+void FlipBackbufferBeforeSwap(EGLDisplay dpy, EGLSurface surf);
+void CleanupFlipContext(EGLContext ctx);
 
 namespace {
 
@@ -11649,7 +11651,9 @@ void H_eglDestroyContext(uint64_t* x, Vec128* v) {
   auto fn = phx::glhost::ResolveEgl("eglDestroyContext", entry_eglDestroyContext);
   if (!fn) { x[0] = 0; return; }
   phx::glhost::TraceEnter("eglDestroyContext", x);
-  EGLBoolean r = fn(reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(x[0])), reinterpret_cast<EGLContext>(static_cast<uintptr_t>(x[1])));
+  EGLContext ctx = reinterpret_cast<EGLContext>(static_cast<uintptr_t>(x[1]));
+  phx::glhost::CleanupFlipContext(ctx);
+  EGLBoolean r = fn(reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(x[0])), ctx);
   x[0] = static_cast<uint64_t>(static_cast<uint32_t>(r));
   phx::glhost::TraceLeave("eglDestroyContext", static_cast<uint64_t>(x[0]), true);
 }
@@ -12769,7 +12773,10 @@ void H_eglSwapBuffers(uint64_t* x, Vec128* v) {
   // pairs the new scale with the buffer still attached, which the compositor
   // rejects as a fatal protocol error.
   phx::platform::ApplyPendingBufferScaleForSwap();
-  EGLBoolean r = fn(reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(x[0])), reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(x[1])));
+  EGLDisplay dpy = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(x[0]));
+  EGLSurface surf = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(x[1]));
+  phx::glhost::FlipBackbufferBeforeSwap(dpy, surf);
+  EGLBoolean r = fn(dpy, surf);
   x[0] = static_cast<uint64_t>(static_cast<uint32_t>(r));
   // After the parent's commit, never before: see PumpOverlayForSwap()'s note.
   // This is the only per-frame hook the TAB panel has -- the game never calls

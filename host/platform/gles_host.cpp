@@ -23,8 +23,10 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "config.h"
 #include "phx/hostcall.h"
 #include "phx/runtime.h"
 
@@ -349,6 +351,239 @@ void RegisterGlSupportHostcalls() {
   RegisterHostFn("phx.gl.scratch", HostScratch);
   RegisterHostFn("phx.gl.stats", HostStats);
   RegisterHostFn("phx.gl.probe", HostProbe);
+}
+
+namespace {
+
+struct FlipTarget {
+  GLuint fbo = 0;
+  GLuint rbo = 0;
+  int width = 0;
+  int height = 0;
+  GLenum fmt = 0x8058;  // GL_RGBA8
+};
+
+struct FlipProcs {
+  bool ready = false;
+  EGLContext (*eglGetCurrentContext)() = nullptr;
+  EGLSurface (*eglGetCurrentSurface)(EGLint) = nullptr;
+  EGLBoolean (*eglQuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint*) = nullptr;
+
+  void (*glGetIntegerv)(GLenum, GLint*) = nullptr;
+  void (*glGetBooleanv)(GLenum, GLboolean*) = nullptr;
+  GLboolean (*glIsEnabled)(GLenum) = nullptr;
+  void (*glEnable)(GLenum) = nullptr;
+  void (*glDisable)(GLenum) = nullptr;
+  void (*glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
+  void (*glGenFramebuffers)(GLsizei, GLuint*) = nullptr;
+  void (*glDeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
+  void (*glBindFramebuffer)(GLenum, GLuint) = nullptr;
+  GLenum (*glCheckFramebufferStatus)(GLenum) = nullptr;
+  void (*glGenRenderbuffers)(GLsizei, GLuint*) = nullptr;
+  void (*glDeleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
+  void (*glBindRenderbuffer)(GLenum, GLuint) = nullptr;
+  void (*glRenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
+  void (*glFramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+  void (*glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint,
+                            GLbitfield, GLenum) = nullptr;
+  void (*glReadBuffer)(GLenum) = nullptr;
+  void (*glGetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint*) = nullptr;
+};
+
+FlipProcs& GetFlipProcs() {
+  static std::once_flag once;
+  static FlipProcs p;
+  std::call_once(once, [] {
+    p.eglGetCurrentContext = reinterpret_cast<EGLContext (*)()>(
+        LoadEglSymbol("eglGetCurrentContext"));
+    p.eglGetCurrentSurface = reinterpret_cast<EGLSurface (*)(EGLint)>(
+        LoadEglSymbol("eglGetCurrentSurface"));
+    p.eglQuerySurface = reinterpret_cast<EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint*)>(
+        LoadEglSymbol("eglQuerySurface"));
+
+    p.glGetIntegerv = reinterpret_cast<void (*)(GLenum, GLint*)>(LoadGlesSymbol("glGetIntegerv"));
+    p.glGetBooleanv = reinterpret_cast<void (*)(GLenum, GLboolean*)>(LoadGlesSymbol("glGetBooleanv"));
+    p.glIsEnabled = reinterpret_cast<GLboolean (*)(GLenum)>(LoadGlesSymbol("glIsEnabled"));
+    p.glEnable = reinterpret_cast<void (*)(GLenum)>(LoadGlesSymbol("glEnable"));
+    p.glDisable = reinterpret_cast<void (*)(GLenum)>(LoadGlesSymbol("glDisable"));
+    p.glColorMask = reinterpret_cast<void (*)(GLboolean, GLboolean, GLboolean, GLboolean)>(
+        LoadGlesSymbol("glColorMask"));
+    p.glGenFramebuffers = reinterpret_cast<void (*)(GLsizei, GLuint*)>(
+        LoadGlesSymbol("glGenFramebuffers"));
+    p.glDeleteFramebuffers = reinterpret_cast<void (*)(GLsizei, const GLuint*)>(
+        LoadGlesSymbol("glDeleteFramebuffers"));
+    p.glBindFramebuffer = reinterpret_cast<void (*)(GLenum, GLuint)>(
+        LoadGlesSymbol("glBindFramebuffer"));
+    p.glCheckFramebufferStatus = reinterpret_cast<GLenum (*)(GLenum)>(
+        LoadGlesSymbol("glCheckFramebufferStatus"));
+    p.glGenRenderbuffers = reinterpret_cast<void (*)(GLsizei, GLuint*)>(
+        LoadGlesSymbol("glGenRenderbuffers"));
+    p.glDeleteRenderbuffers = reinterpret_cast<void (*)(GLsizei, const GLuint*)>(
+        LoadGlesSymbol("glDeleteRenderbuffers"));
+    p.glBindRenderbuffer = reinterpret_cast<void (*)(GLenum, GLuint)>(
+        LoadGlesSymbol("glBindRenderbuffer"));
+    p.glRenderbufferStorage = reinterpret_cast<void (*)(GLenum, GLenum, GLsizei, GLsizei)>(
+        LoadGlesSymbol("glRenderbufferStorage"));
+    p.glFramebufferRenderbuffer = reinterpret_cast<void (*)(GLenum, GLenum, GLenum, GLuint)>(
+        LoadGlesSymbol("glFramebufferRenderbuffer"));
+    p.glBlitFramebuffer = reinterpret_cast<void (*)(GLint, GLint, GLint, GLint, GLint, GLint,
+                                                    GLint, GLint, GLbitfield, GLenum)>(
+        LoadGlesSymbol("glBlitFramebuffer"));
+    p.glReadBuffer = reinterpret_cast<void (*)(GLenum)>(LoadGlesSymbol("glReadBuffer"));
+    p.glGetFramebufferAttachmentParameteriv = reinterpret_cast<void (*)(GLenum, GLenum, GLenum, GLint*)>(
+        LoadGlesSymbol("glGetFramebufferAttachmentParameteriv"));
+
+    p.ready = p.eglGetCurrentContext && p.eglGetCurrentSurface && p.eglQuerySurface &&
+              p.glGetIntegerv && p.glGetBooleanv && p.glIsEnabled && p.glEnable &&
+              p.glDisable && p.glColorMask && p.glGenFramebuffers && p.glDeleteFramebuffers &&
+              p.glBindFramebuffer && p.glCheckFramebufferStatus && p.glGenRenderbuffers &&
+              p.glDeleteRenderbuffers && p.glBindRenderbuffer && p.glRenderbufferStorage &&
+              p.glFramebufferRenderbuffer && p.glBlitFramebuffer;
+  });
+  return p;
+}
+
+std::mutex g_flip_mu;
+std::unordered_map<EGLContext, FlipTarget> g_flip_targets;
+
+}  // namespace
+
+void FlipBackbufferBeforeSwap(EGLDisplay dpy, EGLSurface surf) {
+  if (phx::ActiveFlipMode() != phx::FlipMode::kRotate180) return;
+  if (!dpy || !surf) return;
+
+  const FlipProcs& p = GetFlipProcs();
+  if (!p.ready) return;
+
+  EGLContext ctx = p.eglGetCurrentContext();
+  if (!ctx) return;
+  constexpr EGLint kEglDraw = 0x3059;
+  constexpr EGLint kEglWidth = 0x3057;
+  constexpr EGLint kEglHeight = 0x3056;
+  if (p.eglGetCurrentSurface(kEglDraw) != surf) return;
+
+  EGLint w = 0, h = 0;
+  if (!p.eglQuerySurface(dpy, surf, kEglWidth, &w) ||
+      !p.eglQuerySurface(dpy, surf, kEglHeight, &h) || w <= 0 || h <= 0) {
+    return;
+  }
+
+  constexpr GLenum kGlMajorVersion = 0x821B;
+  GLint gl_major = 0;
+  p.glGetIntegerv(kGlMajorVersion, &gl_major);
+  if (gl_major < 3) return;
+
+  constexpr GLenum kGlFramebuffer = 0x8D40;
+  constexpr GLenum kGlReadFramebuffer = 0x8CA8;
+  constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
+  constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
+  constexpr GLenum kGlDrawFramebufferBinding = 0x8CA6;
+  constexpr GLenum kGlRenderbuffer = 0x8D41;
+  constexpr GLenum kGlRenderbufferBinding = 0x8CA7;
+  constexpr GLenum kGlColorAttachment0 = 0x8CE0;
+  constexpr GLenum kGlFramebufferComplete = 0x8CD5;
+  constexpr GLenum kGlScissorTest = 0x0C11;
+  constexpr GLenum kGlColorWritemask = 0x0C23;
+  constexpr GLenum kGlColorBufferBit = 0x00004000;
+  constexpr GLenum kGlNearest = 0x2600;
+  constexpr GLenum kGlBack = 0x0405;
+  constexpr GLenum kGlReadBuffer = 0x0C02;
+  constexpr GLenum kGlRgba8 = 0x8058;
+  constexpr GLenum kGlSrgb8Alpha8 = 0x8C43;
+  constexpr GLenum kGlFramebufferAttachmentColorEncoding = 0x8210;
+  constexpr GLenum kGlSrgb = 0x8C40;
+
+  GLint prev_read_fbo = 0, prev_draw_fbo = 0, prev_rbo = 0, prev_read_buf = kGlBack;
+  p.glGetIntegerv(kGlReadFramebufferBinding, &prev_read_fbo);
+  p.glGetIntegerv(kGlDrawFramebufferBinding, &prev_draw_fbo);
+  p.glGetIntegerv(kGlRenderbufferBinding, &prev_rbo);
+  const GLboolean scissor_was = p.glIsEnabled(kGlScissorTest);
+  GLboolean cmask[4] = {1, 1, 1, 1};
+  p.glGetBooleanv(kGlColorWritemask, cmask);
+
+  FlipTarget target;
+  {
+    std::lock_guard<std::mutex> lock(g_flip_mu);
+    target = g_flip_targets[ctx];
+  }
+
+  if (target.fbo == 0 || target.rbo == 0 || target.width != w || target.height != h) {
+    GLenum want_fmt = kGlRgba8;
+    if (p.glGetFramebufferAttachmentParameteriv) {
+      p.glBindFramebuffer(kGlReadFramebuffer, 0);
+      GLint enc = 0;
+      p.glGetFramebufferAttachmentParameteriv(kGlReadFramebuffer, kGlBack,
+                                              kGlFramebufferAttachmentColorEncoding, &enc);
+      if (enc == static_cast<GLint>(kGlSrgb)) want_fmt = kGlSrgb8Alpha8;
+    }
+    if (target.fbo == 0) p.glGenFramebuffers(1, &target.fbo);
+    if (target.rbo == 0) p.glGenRenderbuffers(1, &target.rbo);
+    p.glBindRenderbuffer(kGlRenderbuffer, target.rbo);
+    p.glRenderbufferStorage(kGlRenderbuffer, want_fmt, w, h);
+    p.glBindFramebuffer(kGlDrawFramebuffer, target.fbo);
+    p.glFramebufferRenderbuffer(kGlDrawFramebuffer, kGlColorAttachment0, kGlRenderbuffer,
+                                target.rbo);
+    if (p.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete &&
+        want_fmt != kGlRgba8) {
+      want_fmt = kGlRgba8;
+      p.glRenderbufferStorage(kGlRenderbuffer, want_fmt, w, h);
+      p.glFramebufferRenderbuffer(kGlDrawFramebuffer, kGlColorAttachment0, kGlRenderbuffer,
+                                  target.rbo);
+    }
+    if (p.glCheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+      p.glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
+      p.glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(prev_draw_fbo));
+      p.glBindRenderbuffer(kGlRenderbuffer, static_cast<GLuint>(prev_rbo));
+      return;
+    }
+    target.width = w;
+    target.height = h;
+    target.fmt = want_fmt;
+    std::lock_guard<std::mutex> lock(g_flip_mu);
+    g_flip_targets[ctx] = target;
+  }
+
+  if (scissor_was) p.glDisable(kGlScissorTest);
+  p.glColorMask(1, 1, 1, 1);
+
+  p.glBindFramebuffer(kGlReadFramebuffer, 0);
+  if (p.glReadBuffer) {
+    p.glGetIntegerv(kGlReadBuffer, &prev_read_buf);
+    p.glReadBuffer(kGlBack);
+  }
+  p.glBindFramebuffer(kGlDrawFramebuffer, target.fbo);
+  p.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, kGlColorBufferBit, kGlNearest);
+
+  p.glBindFramebuffer(kGlReadFramebuffer, target.fbo);
+  if (p.glReadBuffer) p.glReadBuffer(kGlColorAttachment0);
+  p.glBindFramebuffer(kGlDrawFramebuffer, 0);
+  p.glBlitFramebuffer(0, 0, w, h, w, h, 0, 0, kGlColorBufferBit, kGlNearest);
+
+  p.glBindFramebuffer(kGlReadFramebuffer, static_cast<GLuint>(prev_read_fbo));
+  if (p.glReadBuffer && prev_read_fbo == 0) {
+    p.glReadBuffer(static_cast<GLenum>(prev_read_buf));
+  }
+  p.glBindFramebuffer(kGlDrawFramebuffer, static_cast<GLuint>(prev_draw_fbo));
+  p.glBindRenderbuffer(kGlRenderbuffer, static_cast<GLuint>(prev_rbo));
+  if (scissor_was) p.glEnable(kGlScissorTest);
+  p.glColorMask(cmask[0], cmask[1], cmask[2], cmask[3]);
+}
+
+void CleanupFlipContext(EGLContext ctx) {
+  if (!ctx) return;
+  FlipTarget target;
+  {
+    std::lock_guard<std::mutex> lock(g_flip_mu);
+    auto it = g_flip_targets.find(ctx);
+    if (it == g_flip_targets.end()) return;
+    target = it->second;
+    g_flip_targets.erase(it);
+  }
+  const FlipProcs& p = GetFlipProcs();
+  if (p.ready && p.eglGetCurrentContext() == ctx) {
+    if (target.fbo) p.glDeleteFramebuffers(1, &target.fbo);
+    if (target.rbo) p.glDeleteRenderbuffers(1, &target.rbo);
+  }
 }
 
 }  // namespace glhost

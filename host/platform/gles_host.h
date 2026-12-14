@@ -113,5 +113,11 @@ BridgeStats Stats();
 // adds the handful that only exist in this port.
 void RegisterGlSupportHostcalls();
 
+// Rotates the default framebuffer (FBO 0) by 180 degrees in GLES right before
+// eglSwapBuffers when FlipMode::kRotate180 is active, avoiding Wayland surface
+// buffer_transform slow-paths on desktop compositors.
+void FlipBackbufferBeforeSwap(EGLDisplay dpy, EGLSurface surf);
+void CleanupFlipContext(EGLContext ctx);
+
 }  // namespace glhost
 }  // namespace phx

@@ -107,6 +107,58 @@ bool SfntFaceInBounds(const std::vector<uint8_t>& f, size_t offset) {
   return true;
 }
 
+// True when the SFNT face at `offset` has a Windows Unicode name record naming
+// Simplified Chinese ("CJK SC", excluding "Mono").  All offsets/lengths are
+// bounds-checked before reading.
+bool FacePrefersSc(const std::vector<uint8_t>& f, size_t offset) {
+  if (!IsArithmeticBigEndian(f, offset, 12)) return false;
+  const uint16_t num_tables = ReadBe16(f, offset + 4);
+  if (num_tables == 0 || num_tables > 512) return false;
+  const size_t dir = offset + 12;
+  if (!IsArithmeticBigEndian(f, dir, static_cast<size_t>(num_tables) * 16u)) return false;
+
+  size_t name_off = 0, name_len = 0;
+  for (uint16_t i = 0; i < num_tables; ++i) {
+    const size_t rec = dir + static_cast<size_t>(i) * 16u;
+    if (f[rec] == 'n' && f[rec + 1] == 'a' && f[rec + 2] == 'm' && f[rec + 3] == 'e') {
+      name_off = ReadBe32(f, rec + 8);
+      name_len = ReadBe32(f, rec + 12);
+      break;
+    }
+  }
+  if (name_len < 6 || !IsArithmeticBigEndian(f, name_off, name_len)) return false;
+
+  const uint16_t count = ReadBe16(f, name_off + 2);
+  const uint16_t str_rel = ReadBe16(f, name_off + 4);
+  if (str_rel > name_len) return false;
+  const size_t str_base = name_off + str_rel;
+  const size_t records = name_off + 6;
+  if (!IsArithmeticBigEndian(f, records, static_cast<size_t>(count) * 12u)) return false;
+
+  for (uint16_t i = 0; i < count; ++i) {
+    const size_t r = records + static_cast<size_t>(i) * 12u;
+    const uint16_t pid = ReadBe16(f, r);
+    const uint16_t nid = ReadBe16(f, r + 6);
+    const uint16_t len = ReadBe16(f, r + 8);
+    const uint16_t off = ReadBe16(f, r + 10);
+    if (pid != 3 || (nid != 1 && nid != 4) || len < 2 || (len & 1u) != 0) continue;
+    if (!IsArithmeticBigEndian(f, str_base, static_cast<size_t>(off) + len)) continue;
+    std::string ascii;
+    ascii.reserve(len / 2);
+    for (uint16_t j = 0; j < len; j += 2) {
+      if (f[str_base + off + j] == 0) {
+        const uint8_t ch = f[str_base + off + j + 1];
+        ascii.push_back((ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : ' ');
+      }
+    }
+    if (ascii.find("CJK SC") != std::string::npos &&
+        ascii.find("Mono") == std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // 0 = a face at offset 0, >0 = the face offset inside a collection, -1 = reject.
 int FaceOffset(const std::vector<uint8_t>& file) {
   if (file.size() < 12) return -1;
@@ -116,9 +168,15 @@ int FaceOffset(const std::vector<uint8_t>& file) {
     const uint32_t num_fonts = ReadBe32(file, 8);
     if (num_fonts == 0 || num_fonts > 1024) return -1;
     if (!IsArithmeticBigEndian(file, 12, static_cast<size_t>(num_fonts) * 4u)) return -1;
-    const int off = stbtt_GetFontOffsetForIndex(file.data(), 0);
-    if (off <= 0 || static_cast<size_t>(off) >= file.size()) return -1;
-    return SfntFaceInBounds(file, static_cast<size_t>(off)) ? off : -1;
+    int first_valid = -1;
+    for (uint32_t i = 0; i < num_fonts; ++i) {
+      const int off = stbtt_GetFontOffsetForIndex(file.data(), static_cast<int>(i));
+      if (off <= 0 || static_cast<size_t>(off) >= file.size()) continue;
+      if (!SfntFaceInBounds(file, static_cast<size_t>(off))) continue;
+      if (first_valid < 0) first_valid = off;
+      if (FacePrefersSc(file, static_cast<size_t>(off))) return off;
+    }
+    return first_valid;
   }
   // Single face: 0x00010000, 'true', 'typ1' or 'OTTO'.
   const uint32_t magic = ReadBe32(file, 0);
