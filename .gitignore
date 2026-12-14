@@ -14,8 +14,10 @@ guest/proxy/gen/exports/
 *.wav
 *.pcm
 
-# ---- staged runtime (rebuilt by tools/stage_runtime.sh) ----
+# ---- staged runtime & user saves/config (rebuilt by tools/stage_runtime.sh) ----
 /runtime/
+/runtime/data/data/
+/data/
 /guest-sysroot/
 /dl/
 /xdg/
@@ -25,6 +27,7 @@ guest/proxy/gen/exports/
 /output/
 /phx-data/
 /phx-audio.wav
+phx-run.ini
 gl_smoke.ppm
 *.deb
 *.zip

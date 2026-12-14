@@ -555,22 +555,26 @@ void Canvas::BlendPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a
 
 void Canvas::Clear(Rgba color) {
   if (pixels_.empty() || w_ <= 0 || h_ <= 0) return;
-  // Clear overwrites rather than blends, so store the premultiplied colour.
   const int a = Channel(color, 0);
+  if (a == 0) {
+    std::memset(pixels_.data(), 0, pixels_.size());
+    return;
+  }
+  // Clear overwrites rather than blends, so store the premultiplied colour.
   const uint8_t r = Mul8(Channel(color, 24), a);
   const uint8_t g = Mul8(Channel(color, 16), a);
   const uint8_t b = Mul8(Channel(color, 8), a);
-  const size_t n = pixels_.size();
-  for (size_t i = 0; i + 3 < n; i += 4) {
-    pixels_[i + 0] = r;
-    pixels_[i + 1] = g;
-    pixels_[i + 2] = b;
-    pixels_[i + 3] = static_cast<uint8_t>(a);
-  }
+  const uint32_t packed = static_cast<uint32_t>(r) |
+                          (static_cast<uint32_t>(g) << 8) |
+                          (static_cast<uint32_t>(b) << 16) |
+                          (static_cast<uint32_t>(a) << 24);
+  uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_.data());
+  const size_t count = pixels_.size() / 4u;
+  std::fill(dst, dst + count, packed);
 }
 
 // ---------------------------------------------------------------------------
-// Rectangles
+// Rectangles & Shapes
 // ---------------------------------------------------------------------------
 void Canvas::FillRect(int x, int y, int w, int h, Rgba color) {
   if (w <= 0 || h <= 0 || Channel(color, 0) == 0) return;
@@ -589,25 +593,208 @@ void Canvas::FillRect(int x, int y, int w, int h, Rgba color) {
   const uint8_t g = Channel(color, 16);
   const uint8_t b = Channel(color, 8);
   const uint8_t a = Channel(color, 0);
+  const size_t count = static_cast<size_t>(x1 - x0);
 
-  if (a != 255) {  // translucent: per-pixel over blend
+  if (a == 255) {
+    // Opaque fast path: the premultiplied form equals the plain colour bytes.
+    const uint32_t packed = static_cast<uint32_t>(r) |
+                            (static_cast<uint32_t>(g) << 8) |
+                            (static_cast<uint32_t>(b) << 16) |
+                            (static_cast<uint32_t>(255u) << 24);
     for (int64_t yy = y0; yy < y1; ++yy) {
-      for (int64_t xx = x0; xx < x1; ++xx) {
-        BlendPixel(static_cast<int>(xx), static_cast<int>(yy), r, g, b, a);
-      }
+      uint32_t* row = reinterpret_cast<uint32_t*>(
+          &pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
+                    static_cast<size_t>(x0)) * 4u]);
+      std::fill(row, row + count, packed);
     }
     return;
   }
-  // Opaque fast path: the premultiplied form equals the plain colour bytes.
-  const size_t span = static_cast<size_t>(x1 - x0) * 4u;
+
+  // Translucent fast path: premultiply source once outside the pixel loop.
+  const int sr = Mul8(r, a);
+  const int sg = Mul8(g, a);
+  const int sb = Mul8(b, a);
+  const int inv = 255 - a;
   for (int64_t yy = y0; yy < y1; ++yy) {
-    uint8_t* row = &pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
-                             static_cast<size_t>(x0)) * 4u];
-    for (size_t i = 0; i < span; i += 4) {
-      row[i + 0] = r;
-      row[i + 1] = g;
-      row[i + 2] = b;
-      row[i + 3] = 255;
+    uint8_t* p = &pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
+                           static_cast<size_t>(x0)) * 4u];
+    for (size_t xx = 0; xx < count; ++xx, p += 4) {
+      p[0] = static_cast<uint8_t>(std::min<int>(255, sr + Mul8(p[0], inv)));
+      p[1] = static_cast<uint8_t>(std::min<int>(255, sg + Mul8(p[1], inv)));
+      p[2] = static_cast<uint8_t>(std::min<int>(255, sb + Mul8(p[2], inv)));
+      p[3] = static_cast<uint8_t>(std::min<int>(255, a + Mul8(p[3], inv)));
+    }
+  }
+}
+
+void Canvas::FillRectHGradient(int x, int y, int w, int h, Rgba left_color, Rgba right_color) {
+  if (w <= 0 || h <= 0 || pixels_.empty() || w_ <= 0 || h_ <= 0) return;
+  if (w == 1) {
+    FillRect(x, y, w, h, left_color);
+    return;
+  }
+  int64_t x0 = std::max<int64_t>(x, 0);
+  int64_t y0 = std::max<int64_t>(y, 0);
+  int64_t x1 = std::min<int64_t>(static_cast<int64_t>(x) + w, w_);
+  int64_t y1 = std::min<int64_t>(static_cast<int64_t>(y) + h, h_);
+  if (x0 >= x1 || y0 >= y1) return;
+
+  const int lr = Channel(left_color, 24), lg = Channel(left_color, 16),
+            lb = Channel(left_color, 8), la = Channel(left_color, 0);
+  const int rr = Channel(right_color, 24), rg = Channel(right_color, 16),
+            rb = Channel(right_color, 8), ra = Channel(right_color, 0);
+  const float denom = static_cast<float>(w - 1);
+
+  for (int64_t xx = x0; xx < x1; ++xx) {
+    const float t = static_cast<float>(xx - x) / denom;
+    const uint8_t cr = static_cast<uint8_t>(std::lround(lr + (rr - lr) * t));
+    const uint8_t cg = static_cast<uint8_t>(std::lround(lg + (rg - lg) * t));
+    const uint8_t cb = static_cast<uint8_t>(std::lround(lb + (rb - lb) * t));
+    const uint8_t ca = static_cast<uint8_t>(std::lround(la + (ra - la) * t));
+    if (ca == 0) continue;
+    if (ca == 255) {
+      for (int64_t yy = y0; yy < y1; ++yy) {
+        uint8_t* p = &pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
+                               static_cast<size_t>(xx)) * 4u];
+        p[0] = cr;
+        p[1] = cg;
+        p[2] = cb;
+        p[3] = 255;
+      }
+    } else {
+      const int sr = Mul8(cr, ca), sg = Mul8(cg, ca), sb = Mul8(cb, ca);
+      const int inv = 255 - ca;
+      for (int64_t yy = y0; yy < y1; ++yy) {
+        uint8_t* p = &pixels_[(static_cast<size_t>(yy) * static_cast<size_t>(w_) +
+                               static_cast<size_t>(xx)) * 4u];
+        p[0] = static_cast<uint8_t>(std::min<int>(255, sr + Mul8(p[0], inv)));
+        p[1] = static_cast<uint8_t>(std::min<int>(255, sg + Mul8(p[1], inv)));
+        p[2] = static_cast<uint8_t>(std::min<int>(255, sb + Mul8(p[2], inv)));
+        p[3] = static_cast<uint8_t>(std::min<int>(255, ca + Mul8(p[3], inv)));
+      }
+    }
+  }
+}
+
+void Canvas::FillRoundedRect(int x, int y, int w, int h, int radius, Rgba color) {
+  if (w <= 0 || h <= 0 || Channel(color, 0) == 0 || pixels_.empty()) return;
+  const int rad = std::min({std::max(0, radius), w / 2, h / 2});
+  if (rad <= 0) {
+    FillRect(x, y, w, h, color);
+    return;
+  }
+
+  // Fill the non-corner regions with the fast FillRect path.
+  FillRect(x, y + rad, w, h - 2 * rad, color);
+  if (w > 2 * rad) {
+    FillRect(x + rad, y, w - 2 * rad, rad, color);
+    FillRect(x + rad, y + h - rad, w - 2 * rad, rad, color);
+  }
+
+  const uint8_t r = Channel(color, 24);
+  const uint8_t g = Channel(color, 16);
+  const uint8_t b = Channel(color, 8);
+  const uint8_t a = Channel(color, 0);
+  const float fr = static_cast<float>(rad);
+
+  auto draw_corner = [&](int bx, int by, float cx, float cy) {
+    for (int dy = 0; dy < rad; ++dy) {
+      const int py = by + dy;
+      if (py < 0 || py >= h_) continue;
+      for (int dx = 0; dx < rad; ++dx) {
+        const int px = bx + dx;
+        if (px < 0 || px >= w_) continue;
+        const float dist = std::hypot((px + 0.5f) - cx, (py + 0.5f) - cy);
+        const float cov = std::clamp(fr - dist + 0.5f, 0.0f, 1.0f);
+        const int aa = static_cast<int>(std::lround(a * cov));
+        if (aa > 0) BlendPixel(px, py, r, g, b, static_cast<uint8_t>(aa));
+      }
+    }
+  };
+
+  draw_corner(x, y, static_cast<float>(x + rad), static_cast<float>(y + rad));
+  draw_corner(x + w - rad, y, static_cast<float>(x + w - rad), static_cast<float>(y + rad));
+  draw_corner(x, y + h - rad, static_cast<float>(x + rad), static_cast<float>(y + h - rad));
+  draw_corner(x + w - rad, y + h - rad, static_cast<float>(x + w - rad),
+              static_cast<float>(y + h - rad));
+}
+
+void Canvas::StrokeRoundedRect(int x, int y, int w, int h, int radius, int thickness,
+                               Rgba color) {
+  if (w <= 0 || h <= 0 || thickness <= 0 || Channel(color, 0) == 0 || pixels_.empty()) {
+    return;
+  }
+  const int rad = std::min({std::max(0, radius), w / 2, h / 2});
+  if (rad <= 0) {
+    StrokeRect(x, y, w, h, thickness, color);
+    return;
+  }
+  const int ti = std::min(thickness, std::min(w, h) / 2);
+  if (ti <= 0) return;
+
+  // Straight edges between the corner quadrants.
+  if (w > 2 * rad) {
+    FillRect(x + rad, y, w - 2 * rad, ti, color);
+    FillRect(x + rad, y + h - ti, w - 2 * rad, ti, color);
+  }
+  if (h > 2 * rad) {
+    FillRect(x, y + rad, ti, h - 2 * rad, color);
+    FillRect(x + w - ti, y + rad, ti, h - 2 * rad, color);
+  }
+
+  const uint8_t r = Channel(color, 24);
+  const uint8_t g = Channel(color, 16);
+  const uint8_t b = Channel(color, 8);
+  const uint8_t a = Channel(color, 0);
+  const float fr_out = static_cast<float>(rad);
+  const float fr_in = std::max(0.0f, static_cast<float>(rad - ti));
+
+  auto draw_corner = [&](int bx, int by, float cx, float cy) {
+    for (int dy = 0; dy < rad; ++dy) {
+      const int py = by + dy;
+      if (py < 0 || py >= h_) continue;
+      for (int dx = 0; dx < rad; ++dx) {
+        const int px = bx + dx;
+        if (px < 0 || px >= w_) continue;
+        const float dist = std::hypot((px + 0.5f) - cx, (py + 0.5f) - cy);
+        const float cov_out = std::clamp(fr_out - dist + 0.5f, 0.0f, 1.0f);
+        const float cov_in = fr_in > 0.0f ? std::clamp(fr_in - dist + 0.5f, 0.0f, 1.0f) : 0.0f;
+        const float cov = std::max(0.0f, cov_out - cov_in);
+        const int aa = static_cast<int>(std::lround(a * cov));
+        if (aa > 0) BlendPixel(px, py, r, g, b, static_cast<uint8_t>(aa));
+      }
+    }
+  };
+
+  draw_corner(x, y, static_cast<float>(x + rad), static_cast<float>(y + rad));
+  draw_corner(x + w - rad, y, static_cast<float>(x + w - rad), static_cast<float>(y + rad));
+  draw_corner(x, y + h - rad, static_cast<float>(x + rad), static_cast<float>(y + h - rad));
+  draw_corner(x + w - rad, y + h - rad, static_cast<float>(x + w - rad),
+              static_cast<float>(y + h - rad));
+}
+
+void Canvas::FillCircle(int cx, int cy, int radius, Rgba color) {
+  if (radius <= 0 || Channel(color, 0) == 0 || pixels_.empty()) return;
+  const int64_t x0 = std::max<int64_t>(cx - radius - 1, 0);
+  const int64_t y0 = std::max<int64_t>(cy - radius - 1, 0);
+  const int64_t x1 = std::min<int64_t>(cx + radius + 2, w_);
+  const int64_t y1 = std::min<int64_t>(cy + radius + 2, h_);
+  if (x0 >= x1 || y0 >= y1) return;
+
+  const uint8_t r = Channel(color, 24);
+  const uint8_t g = Channel(color, 16);
+  const uint8_t b = Channel(color, 8);
+  const uint8_t a = Channel(color, 0);
+  const float fr = static_cast<float>(radius);
+  const float fcx = static_cast<float>(cx) + 0.5f;
+  const float fcy = static_cast<float>(cy) + 0.5f;
+
+  for (int64_t py = y0; py < y1; ++py) {
+    for (int64_t px = x0; px < x1; ++px) {
+      const float dist = std::hypot((px + 0.5f) - fcx, (py + 0.5f) - fcy);
+      const float cov = std::clamp(fr - dist + 0.5f, 0.0f, 1.0f);
+      const int aa = static_cast<int>(std::lround(a * cov));
+      if (aa > 0) BlendPixel(static_cast<int>(px), static_cast<int>(py), r, g, b, static_cast<uint8_t>(aa));
     }
   }
 }
@@ -673,17 +860,34 @@ int Canvas::DrawText(int x, int y, const char* utf8, Rgba color, int size_px) {
 
     const int gx = origin + gl->xoff;
     const int gy = y + gl->yoff;
-    for (int row = 0; row < gl->h; ++row) {
+    const int row0 = std::max(0, -gy);
+    const int row1 = std::min(gl->h, h_ - gy);
+    const int col0 = std::max(0, -gx);
+    const int col1 = std::min(gl->w, w_ - gx);
+    if (row0 >= row1 || col0 >= col1) continue;
+
+    for (int row = row0; row < row1; ++row) {
       const int py = gy + row;
-      if (py < 0 || py >= h_) continue;
       const uint8_t* src = &gl->coverage[static_cast<size_t>(row) * gl->w];
-      for (int col = 0; col < gl->w; ++col) {
+      uint8_t* dst = &pixels_[(static_cast<size_t>(py) * static_cast<size_t>(w_) +
+                               static_cast<size_t>(gx + col0)) * 4u];
+      for (int col = col0; col < col1; ++col, dst += 4) {
         const int cov = src[col];
         if (cov == 0) continue;
-        const int px = gx + col;
-        if (px < 0 || px >= w_) continue;
         const int a = ca >= 255 ? cov : (cov * ca + 127) / 255;
-        BlendPixel(px, py, r, g, b, static_cast<uint8_t>(a));
+        if (a == 0) continue;
+        if (a >= 255) {
+          dst[0] = r;
+          dst[1] = g;
+          dst[2] = b;
+          dst[3] = 255;
+        } else {
+          const int inv = 255 - a;
+          dst[0] = static_cast<uint8_t>(std::min<int>(255, Mul8(r, a) + Mul8(dst[0], inv)));
+          dst[1] = static_cast<uint8_t>(std::min<int>(255, Mul8(g, a) + Mul8(dst[1], inv)));
+          dst[2] = static_cast<uint8_t>(std::min<int>(255, Mul8(b, a) + Mul8(dst[2], inv)));
+          dst[3] = static_cast<uint8_t>(std::min<int>(255, a + Mul8(dst[3], inv)));
+        }
       }
     }
   }

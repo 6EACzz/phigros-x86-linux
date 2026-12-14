@@ -24,9 +24,13 @@
 #include "input.h"
 
 #include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <wayland-client.h>
 #include <wayland-egl-core.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -38,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "clock.h"
@@ -108,6 +113,31 @@ struct WindowState {
   // Which row the current press started on, so a release can be matched against
   // it and a drag off the row cancels.  -1 when no press is outstanding.
   int overlay_press_row = -1;
+  int overlay_hover_row = -1;
+  bool overlay_hover_close = false;
+  bool overlay_press_close = false;
+  bool overlay_pointer_captured = false;
+  bool overlay_dirty = true;
+  bool overlay_retry_present = false;
+  int64_t overlay_last_perf_ns = 0;
+
+  // Dedicated host event/overlay thread so the TAB panel stays responsive and
+  // can restart the game even when the guest/render thread is completely wedged.
+  std::mutex wl_dispatch_mu;
+  std::mutex overlay_mu;
+  int wake_fd = -1;
+  std::atomic<bool> stop_overlay_thread{false};
+  std::thread overlay_thread;
+
+  // Deferred wl_egl_window / wl_surface updates applied safely on the render
+  // thread right before eglSwapBuffers or during Dispatch().
+  std::atomic<bool> egl_resize_pending{false};
+  uint32_t egl_resize_w = 0;
+  uint32_t egl_resize_h = 0;
+  std::atomic<bool> transform_dirty{false};
+  std::atomic<int64_t> last_swap_atomic_ns{0};
+  std::atomic<bool> first_frame_atomic{false};
+  wl_buffer* init_shm_buffer = nullptr;
 
 // ---- Deferred resize ----------------------------------------------------
 //
@@ -289,6 +319,129 @@ int64_t ResizeSettleNs() {
 }
 
 
+void WakeOverlay(WindowState* state) {
+  if (!state || state->wake_fd < 0) return;
+  uint64_t one = 1;
+  const ssize_t r = ::write(state->wake_fd, &one, sizeof(one));
+  (void)r;
+}
+
+void MarkOverlayDirty(WindowState* state) {
+  if (!state) return;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    state->overlay_dirty = true;
+  }
+  WakeOverlay(state);
+}
+
+int32_t BufferTransformForFlip(phx::FlipMode mode) {
+  switch (mode) {
+    case phx::FlipMode::kRotate180: return WL_OUTPUT_TRANSFORM_180;
+    case phx::FlipMode::kFlipVertical: return WL_OUTPUT_TRANSFORM_FLIPPED_180;
+    default: return WL_OUTPUT_TRANSFORM_NORMAL;
+  }
+}
+
+void ApplyOpaqueRegionFor(WindowState* state, uint32_t width, uint32_t height);
+int32_t ApplyPendingBufferScale(WindowState* state);
+
+void ApplyBufferTransformLocked(WindowState* state) {
+  if (!state || !state->surface) return;
+  if (wl_surface_get_version(state->surface) < 2) return;
+  wl_surface_set_buffer_transform(state->surface,
+                                  BufferTransformForFlip(phx::ActiveFlipMode()));
+}
+
+void QueueEglResize(WindowState* state, uint32_t width, uint32_t height) {
+  if (!state || width == 0 || height == 0) return;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    state->egl_resize_w = width;
+    state->egl_resize_h = height;
+  }
+  state->egl_resize_pending.store(true, std::memory_order_release);
+}
+
+void ApplyPendingSurfaceChangesOnRenderThread(WindowState* state) {
+  if (!state) return;
+  const bool need_resize = state->egl_resize_pending.exchange(false, std::memory_order_acquire);
+  const bool need_transform = state->transform_dirty.exchange(false, std::memory_order_acquire);
+  if (!need_resize && !state->scale_dirty && !need_transform) return;
+
+  uint32_t rw = 0;
+  uint32_t rh = 0;
+  if (need_resize) {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    rw = state->egl_resize_w;
+    rh = state->egl_resize_h;
+  }
+
+  std::lock_guard<std::mutex> wlock(state->wl_dispatch_mu);
+  if (need_resize && rw > 0 && rh > 0) {
+    if (state->egl_window) {
+      const int32_t scale = state->scale > 0 ? state->scale : 1;
+      wl_egl_window_resize(state->egl_window, static_cast<int>(rw) * scale,
+                           static_cast<int>(rh) * scale, 0, 0);
+    }
+    ApplyOpaqueRegionFor(state, rw, rh);
+  }
+  if (state->scale_dirty) {
+    ApplyPendingBufferScale(state);
+  }
+  if (need_transform) {
+    ApplyBufferTransformLocked(state);
+  }
+}
+
+void InitBufRelease(void* data, wl_buffer* buffer) {
+  auto* state = static_cast<WindowState*>(data);
+  if (state && state->init_shm_buffer == buffer) {
+    state->init_shm_buffer = nullptr;
+  }
+  wl_buffer_destroy(buffer);
+}
+
+const wl_buffer_listener kInitBufListener = {InitBufRelease};
+
+void AttachInitialBlackBufferLocked(WindowState* state) {
+  if (!state || !state->shm || !state->surface) return;
+  if (state->init_shm_buffer != nullptr) return;
+  if (state->first_frame_atomic.load(std::memory_order_relaxed)) return;
+  const int32_t scale = state->scale > 0 ? state->scale : 1;
+  const uint32_t w = (state->width ? state->width : 1280) * static_cast<uint32_t>(scale);
+  const uint32_t h = (state->height ? state->height : 720) * static_cast<uint32_t>(scale);
+  const uint32_t stride = w * 4u;
+  const size_t size = static_cast<size_t>(stride) * static_cast<size_t>(h);
+  if (size == 0) return;
+
+  int fd = ::memfd_create("phx-init", MFD_CLOEXEC);
+  if (fd < 0) return;
+  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    ::close(fd);
+    return;
+  }
+  wl_shm_pool* pool = wl_shm_create_pool(state->shm, fd, static_cast<int32_t>(size));
+  ::close(fd);
+  if (!pool) return;
+  wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, static_cast<int32_t>(w),
+                                             static_cast<int32_t>(h),
+                                             static_cast<int32_t>(stride),
+                                             WL_SHM_FORMAT_XRGB8888);
+  wl_shm_pool_destroy(pool);
+  if (!buf) return;
+  wl_buffer_add_listener(buf, &kInitBufListener, state);
+  state->init_shm_buffer = buf;
+  wl_surface_attach(state->surface, buf, 0, 0);
+  if (wl_surface_get_version(state->surface) >= 4) {
+    wl_surface_damage_buffer(state->surface, 0, 0, static_cast<int32_t>(w),
+                             static_cast<int32_t>(h));
+  } else {
+    wl_surface_damage(state->surface, 0, 0, static_cast<int32_t>(state->width),
+                      static_cast<int32_t>(state->height));
+  }
+}
+
 int64_t MonoNs() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -435,6 +588,10 @@ void SnapToScale(uint32_t* width, uint32_t* height, uint32_t scale) {
 //
 // PHX_WINDOW_HONOUR_CONFIGURE=0 restores the fixed-size behaviour, and
 // PHX_WINDOW_LOCK_ASPECT=1 pins the window to exactly 16:9.
+void HandleOverlayHover(WindowState* state, float norm_x, float norm_y);
+void ClearOverlayHover(WindowState* state);
+void ReadLogicalSize(WindowState* state, uint32_t* w, uint32_t* h);
+
 void ToplevelConfigure(void* data, xdg_toplevel*, int32_t width, int32_t height,
                        wl_array*) {
   auto* state = static_cast<WindowState*>(data);
@@ -454,71 +611,66 @@ void ToplevelConfigure(void* data, xdg_toplevel*, int32_t width, int32_t height,
     ClampToBand(&w, &h);
   }
 
-  // The FIRST toplevel configure is not a resize: it is the window's own startup
-  // handshake, the answer to the size Create() asked for, usually 1276x693 once
-  // a title bar is subtracted.  Deferring it would flash a preview at every
-  // launch and hold the game's real size back by the settle time, so it is
-  // applied at once.  Every configure after it is treated as a user resize.
-  //
-  // Neither `configured` nor "has the guest drawn a frame" can tell them apart:
-  // measured here, xdg_surface.configure has already arrived AND frames 0-4 have
-  // already rendered by the time this first toplevel.configure is delivered, so
-  // both are true for the startup configure too.  Only the count works.
+  const uint32_t scale = state->scale > 0 ? static_cast<uint32_t>(state->scale) : 1u;
+
   if (!state->startup_configure_done) {
     state->startup_configure_done = true;
-    state->window->Resize(w, h);
-    if (state->overlay_ok) state->window->OverlaySyncToSurface();
+    SnapToScale(&w, &h, scale);
+    if (state->overlay_thread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(state->overlay_mu);
+        state->width = w;
+        state->height = h;
+        state->overlay_dirty = true;
+      }
+      QueueEglResize(state, w, h);
+      WakeOverlay(state);
+    } else {
+      state->window->Resize(w, h);
+      if (state->overlay_ok) state->window->OverlaySyncToSurface();
+    }
     std::fprintf(stderr,
                  "[phx] window: initial configure %dx%d -> %ux%u (aspect %.3f)\n",
-                 width, height, state->width, state->height,
-                 state->height ? static_cast<double>(state->width) /
-                                     static_cast<double>(state->height)
-                               : 0.0);
+                 width, height, w, h,
+                 h ? static_cast<double>(w) / static_cast<double>(h) : 0.0);
     return;
   }
 
-  // DEFERRED: record the target and leave the game alone.  See the
-  // "Deferred resize" note on WindowState for why.
-  //
-  // `state->width/height` are deliberately NOT touched here.  They are what
-  // HostWindowSize reports to the guest, so leaving them at the old size is
-  // precisely what stops Unity from re-creating its render target mid-drag.
-  state->pending_raw_width = raw_w;
-  state->pending_raw_height = raw_h;
-  state->pending_width = w;
-  state->pending_height = h;
-  state->pending_last_ns = MonoNs();
-  ++state->pending_configures;
-  const bool changes = (w != state->width) || (h != state->height);
-  state->resize_pending = changes;
-
-  if (!changes) {
-    // The drag came back to where it started.  Drop the pending state so a
-    // release does not "apply" a no-op, and so the panel stops showing the
-    // outline.
-    state->resize_pending = false;
+  // DEFERRED: record the target and leave the game alone.
+  uint32_t cur_w = 0, cur_h = 0;
+  ReadLogicalSize(state, &cur_w, &cur_h);
+  const bool changes = (w != cur_w) || (h != cur_h);
+  bool log_configure = false;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    state->pending_raw_width = raw_w;
+    state->pending_raw_height = raw_h;
+    state->pending_width = w;
+    state->pending_height = h;
+    state->pending_last_ns = MonoNs();
+    ++state->pending_configures;
+    state->resize_pending = changes;
+    state->overlay_dirty = true;
+    log_configure = changes || state->pending_configures <= 1;
   }
 
-  // Grow the surface (and only the surface) to the compositor's size so the
-  // window is fully ours while the drag is in flight.  Without this the new
-  // area belongs to the compositor: the game sits top-left on black and a
-  // subsurface -- which is clipped to its parent -- has nowhere to draw the
-  // pre-resize rectangle.  state->width/height are untouched, so the guest is
-  // still told the old size and keeps rendering at the old size into the
-  // top-left corner of the larger buffer.
-  state->window->ResizeSurfaceOnly(raw_w, raw_h);
-  if (state->overlay_ok) state->window->OverlaySyncToSurface();
+  uint32_t surf_w = raw_w, surf_h = raw_h;
+  SnapToScale(&surf_w, &surf_h, scale);
+  if (state->overlay_thread.joinable()) {
+    QueueEglResize(state, surf_w, surf_h);
+    WakeOverlay(state);
+  } else {
+    state->window->ResizeSurfaceOnly(raw_w, raw_h);
+    if (state->overlay_ok) state->window->OverlaySyncToSurface();
+  }
 
-  // Only log when the target actually moved, or the first configure of a drag.
-  // A drag emits dozens of configures and the log is already the user's biggest
-  // complaint.
-  if (changes || state->pending_configures <= 1) {
+  if (log_configure) {
     std::fprintf(stderr,
                  "[phx] window: configure %dx%d -> target %dx%d (aspect %.3f), "
                  "game stays %ux%u, pending=%d\n",
                  width, height, static_cast<int>(w), static_cast<int>(h),
                  h ? static_cast<double>(w) / static_cast<double>(h) : 0.0,
-                 state->width, state->height, state->resize_pending ? 1 : 0);
+                 cur_w, cur_h, changes ? 1 : 0);
   }
 }
 
@@ -526,22 +678,29 @@ void ToplevelConfigure(void* data, xdg_toplevel*, int32_t width, int32_t height,
 // PointerButton on release, and from the settle timer for compositors that grab
 // the pointer and never send us the release.
 void CommitPendingResize(WindowState* state, const char* why) {
-  if (!state || !state->resize_pending) return;
-  const uint32_t w = state->pending_width;
-  const uint32_t h = state->pending_height;
-  state->resize_pending = false;
-  state->pending_configures = 0;
-  if (state->window) {
-    state->window->Resize(w, h);
-    // The window is back to being the game's size, so the panel goes back to
-    // being a docked column instead of a full-window drag preview.
-    state->window->OverlaySyncToSurface();
-  } else {
+  if (!state) return;
+  uint32_t w = 0, h = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    if (!state->resize_pending) return;
+    w = state->pending_width;
+    h = state->pending_height;
+    const uint32_t scale = state->scale > 0 ? static_cast<uint32_t>(state->scale) : 1u;
+    SnapToScale(&w, &h, scale);
+    state->resize_pending = false;
+    state->pending_configures = 0;
     state->width = w;
     state->height = h;
+    state->overlay_dirty = true;
   }
-  std::fprintf(stderr, "[phx] window: resize applied %ux%u (%s)\n", state->width,
-               state->height, why);
+  if (state->overlay_thread.joinable()) {
+    QueueEglResize(state, w, h);
+    WakeOverlay(state);
+  } else if (state->window) {
+    state->window->Resize(w, h);
+    state->window->OverlaySyncToSurface();
+  }
+  std::fprintf(stderr, "[phx] window: resize applied %ux%u (%s)\n", w, h, why);
 }
 
 void ToplevelClose(void* data, xdg_toplevel*) {
@@ -600,10 +759,12 @@ const wl_callback_listener kFrameListener = {FrameDone};
 // ---- wl_seat / pointer / touch -------------------------------------------
 
 void DeliverMotion(WindowState* state, uint32_t time) {
-  if (!state->input_callback || state->width == 0 || state->height == 0) return;
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (!state->input_callback || w == 0 || h == 0) return;
   if (!state->pointer_down) return;  // hover only -- see pointer_down
-  const float x = float(wl_fixed_to_double(state->pointer_x)) / float(state->width);
-  const float y = float(wl_fixed_to_double(state->pointer_y)) / float(state->height);
+  const float x = float(wl_fixed_to_double(state->pointer_x)) / float(w);
+  const float y = float(wl_fixed_to_double(state->pointer_y)) / float(h);
   state->input_callback(2 /*move*/, x, y, 0, int64_t(time) * 1000000ll);
 }
 
@@ -612,6 +773,12 @@ void PointerEnter(void* data, wl_pointer*, uint32_t, wl_surface* surface,
   auto* state = static_cast<WindowState*>(data);
   state->pointer_x = sx;
   state->pointer_y = sy;
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (w > 0 && h > 0) {
+    HandleOverlayHover(state, float(wl_fixed_to_double(sx)) / float(w),
+                       float(wl_fixed_to_double(sy)) / float(h));
+  }
   (void)surface;
 }
 
@@ -619,6 +786,7 @@ void PointerLeave(void* data, wl_pointer*, uint32_t, wl_surface*) {
   auto* state = static_cast<WindowState*>(data);
   state->pointer_x = 0;
   state->pointer_y = 0;
+  ClearOverlayHover(state);
   // Leaving the surface while held would otherwise strand a contact down for
   // the rest of the session, since no further button event will arrive.
   if (state->pointer_down) {
@@ -633,21 +801,26 @@ void PointerMotion(void* data, wl_pointer*, uint32_t time, wl_fixed_t sx, wl_fix
   auto* state = static_cast<WindowState*>(data);
   state->pointer_x = sx;
   state->pointer_y = sy;
-  DeliverMotion(state, time);
+  if (state->pointer_down) {
+    DeliverMotion(state, time);
+    return;
+  }
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (w > 0 && h > 0) {
+    HandleOverlayHover(state, float(wl_fixed_to_double(sx)) / float(w),
+                       float(wl_fixed_to_double(sy)) / float(h));
+  }
 }
 
 void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t time, uint32_t button,
                    uint32_t state_value) {
   auto* state = static_cast<WindowState*>(data);
 
-  // Normalise against the size the window had when the press began, i.e. BEFORE
-  // committing.  Committing first would resize the window and then divide the
-  // pointer position by the NEW size, so the release would be delivered to the
-  // game at the wrong place -- and a release that lands off its press makes the
-  // game treat the whole gesture as a cancel.  The press and the release must be
-  // in the same coordinate space.
-  const float old_w = state->width > 0 ? float(state->width) : 1.0f;
-  const float old_h = state->height > 0 ? float(state->height) : 1.0f;
+  uint32_t cur_w = 0, cur_h = 0;
+  ReadLogicalSize(state, &cur_w, &cur_h);
+  const float old_w = cur_w > 0 ? float(cur_w) : 1.0f;
+  const float old_h = cur_h > 0 ? float(cur_h) : 1.0f;
   const float x = float(wl_fixed_to_double(state->pointer_x)) / old_w;
   const float y = float(wl_fixed_to_double(state->pointer_y)) / old_h;
 
@@ -658,7 +831,7 @@ void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t time, uint32_t bu
     CommitPendingResize(state, "pointer release");
   }
 
-  if (!state->input_callback || state->width == 0 || state->height == 0) return;
+  if (!state->input_callback || cur_w == 0 || cur_h == 0) return;
   if (button != 0x110 /*BTN_LEFT*/) return;
   state->pointer_down = state_value != 0;
   // wl_pointer.button state: 1 = pressed, 0 = released.
@@ -695,9 +868,11 @@ wl_touch* g_touch = nullptr;
 
 void DeliverTouch(WindowState* state, int32_t action, int32_t id, wl_fixed_t sx,
                   wl_fixed_t sy, uint32_t time) {
-  if (!state->input_callback || state->width == 0 || state->height == 0) return;
-  const float x = float(wl_fixed_to_double(sx)) / float(state->width);
-  const float y = float(wl_fixed_to_double(sy)) / float(state->height);
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (!state->input_callback || w == 0 || h == 0) return;
+  const float x = float(wl_fixed_to_double(sx)) / float(w);
+  const float y = float(wl_fixed_to_double(sy)) / float(h);
   state->input_callback(action, x, y, id, int64_t(time) * 1000000ll);
 }
 
@@ -706,18 +881,18 @@ void TouchDown(void* data, wl_touch*, uint32_t serial, uint32_t time,
   auto* state = static_cast<WindowState*>(data);
   (void)serial;
   (void)surface;
-  state->touch_points[id] = {float(wl_fixed_to_double(sx)) / float(state->width),
-                             float(wl_fixed_to_double(sy)) / float(state->height)};
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (w > 0 && h > 0) {
+    state->touch_points[id] = {float(wl_fixed_to_double(sx)) / float(w),
+                               float(wl_fixed_to_double(sy)) / float(h)};
+  }
   DeliverTouch(state, 0 /*down*/, id, sx, sy, time);
 }
 
 void TouchUp(void* data, wl_touch*, uint32_t serial, uint32_t time, int32_t id) {
   auto* state = static_cast<WindowState*>(data);
   (void)serial;
-  // wl_touch.up carries no position, so report the last known one; Phigros
-  // scores the release point, so a stale coordinate would misplace a hold end.
-  // Read it BEFORE committing: the stored point was normalised against the old
-  // window size, and the commit changes that size.
   auto it = state->touch_points.find(id);
   const float x = it == state->touch_points.end() ? 0.0f : it->second.first;
   const float y = it == state->touch_points.end() ? 0.0f : it->second.second;
@@ -734,8 +909,12 @@ void TouchUp(void* data, wl_touch*, uint32_t serial, uint32_t time, int32_t id) 
 void TouchMotion(void* data, wl_touch*, uint32_t time, int32_t id, wl_fixed_t sx,
                  wl_fixed_t sy) {
   auto* state = static_cast<WindowState*>(data);
-  state->touch_points[id] = {float(wl_fixed_to_double(sx)) / float(state->width),
-                             float(wl_fixed_to_double(sy)) / float(state->height)};
+  uint32_t w = 0, h = 0;
+  ReadLogicalSize(state, &w, &h);
+  if (w > 0 && h > 0) {
+    state->touch_points[id] = {float(wl_fixed_to_double(sx)) / float(w),
+                               float(wl_fixed_to_double(sy)) / float(h)};
+  }
   DeliverTouch(state, 2 /*move*/, id, sx, sy, time);
 }
 
@@ -781,6 +960,8 @@ constexpr uint32_t kEvdevKeyTab = 15;
 constexpr uint32_t kEvdevKeyEnter = 28;
 constexpr uint32_t kEvdevKeySpace = 57;
 constexpr uint32_t kEvdevKeyUp = 103;
+constexpr uint32_t kEvdevKeyLeft = 105;
+constexpr uint32_t kEvdevKeyRight = 106;
 constexpr uint32_t kEvdevKeyDown = 108;
 
 wl_keyboard* g_keyboard = nullptr;
@@ -1082,22 +1263,22 @@ namespace {
 // game does not paint is premultiplied-transparent.  An opaque region makes the
 // compositor drop the alpha channel for this surface, which is what the 鸿蒙
 // adapter got for free from HarmonyOS's window compositor.
-void ApplyOpaqueRegion(WindowState* state) {
+void ApplyOpaqueRegionFor(WindowState* state, uint32_t width, uint32_t height) {
   if (!state || !state->surface || !state->compositor) return;
-  if (state->width == 0 || state->height == 0) return;
+  if (width == 0 || height == 0) return;
   wl_region* region = wl_compositor_create_region(state->compositor);
   if (!region) return;
-  // The opaque region is expressed in buffer (device) pixels, not surface-local
-  // logical ones: wl_surface.set_opaque_region takes coordinates in the same
-  // space as the attached buffer, which is scaled.  Using the logical size here
-  // would leave the bottom-right corner of a HiDPI buffer marked transparent,
-  // and the guest writes alpha=0 where it has not drawn.
   const int32_t scale = state->scale > 0 ? state->scale : 1;
-  wl_region_add(region, 0, 0, static_cast<int32_t>(state->width) * scale,
-                static_cast<int32_t>(state->height) * scale);
+  wl_region_add(region, 0, 0, static_cast<int32_t>(width) * scale,
+                static_cast<int32_t>(height) * scale);
   wl_surface_set_opaque_region(state->surface, region);
   wl_region_destroy(region);
   state->opaque_set = true;
+}
+
+void ApplyOpaqueRegion(WindowState* state) {
+  if (!state) return;
+  ApplyOpaqueRegionFor(state, state->width, state->height);
 }
 
 // Declare the buffer scale to the compositor.  Without this a buffer that is
@@ -1174,8 +1355,8 @@ void ApplyPendingBufferScaleForSwap() {
     platform::HostWindow* window = entry.second;
     if (!window) continue;
     WindowState* state = window->MutableState();
-    if (!state || !state->scale_dirty) continue;
-    ApplyPendingBufferScale(state);
+    if (!state) continue;
+    ApplyPendingSurfaceChangesOnRenderThread(state);
   }
 }
 
@@ -1183,6 +1364,7 @@ void ApplyPendingBufferScaleForSwap() {
 // PumpOverlayForSwap() sits next to the other swap-path hooks.
 namespace {
 std::string OverlayFontPath();
+void OverlayThreadMain(WindowState* state);
 }  // namespace
 
 // Gives every live window's panel first refusal on a normalised pointer event.
@@ -1199,26 +1381,20 @@ bool PanelConsumeInput(int32_t action, float norm_x, float norm_y) {
 
 // Runs the TAB panel once per presented frame.
 //
-// The game never calls phx.window.swap -- it presents through the proxied
-// eglSwapBuffers, which is the hostcall that actually runs once per frame.  So
-// the panel hangs off the swap, not off the window hostcall.
-//
-// Ordering is the whole point.  The guest's eglSwapBuffers has just committed
-// the parent surface, and OverlayVulkan::Present() may then wait on the
-// compositor's frame callback for the subsurface.  Drawing the panel *after* the
-// parent's commit means the panel can never be the thing that keeps the parent
-// from being committed -- the failure mode the overlay's own notes warn about.
-//
-// This must never be able to break rendering: every failure path inside leaves
-// the panel absent and the game's frame untouched.
+// With the dedicated overlay thread owning rendering & input, this swap hook
+// only updates frame timing stats (zero CPU rasterization or Vulkan work on
+// the game's render thread).
 void PumpOverlayForSwap() {
   std::lock_guard<std::mutex> lock(g_mutex);
   for (auto& entry : g_windows) {
     platform::HostWindow* window = entry.second;
     if (!window) continue;
+    WindowState* st = window->MutableState();
+    const bool was_first = st && st->first_frame_atomic.load(std::memory_order_relaxed);
     window->NoteFramePresented();
-    window->OverlayInitOnce(OverlayFontPath().c_str());
-    window->OverlayPump();
+    if (st && !was_first && st->first_frame_atomic.load(std::memory_order_relaxed)) {
+      MarkOverlayDirty(st);
+    }
   }
 }
 
@@ -1380,6 +1556,16 @@ bool HostWindow::Create(uint32_t width, uint32_t height, const std::string& titl
                width, height, title.c_str(), id_,
                static_cast<unsigned>(wl_compositor_get_version(state_->compositor)));
   ApplyOpaqueRegion(state_);
+  if (phx::ActiveFlipMode() != phx::FlipMode::kNone) {
+    state_->transform_dirty.store(true, std::memory_order_release);
+  }
+  // Initialise the Vulkan TAB overlay immediately and start its dedicated
+  // thread so the menu can be opened and Reset Game can run at any time, even
+  // if the guest freezes before presenting its first frame.
+  OverlayInitOnce(OverlayFontPath().c_str());
+  state_->wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  state_->stop_overlay_thread.store(false, std::memory_order_release);
+  state_->overlay_thread = std::thread(OverlayThreadMain, state_);
   return true;
 }
 
@@ -1393,6 +1579,18 @@ void HostWindow::Destroy() {
   }
   WindowState* state = state_;
   state_ = nullptr;
+
+  state->stop_overlay_thread.store(true, std::memory_order_release);
+  WakeOverlay(state);
+  if (state->overlay_thread.joinable()) state->overlay_thread.join();
+  if (state->wake_fd >= 0) {
+    ::close(state->wake_fd);
+    state->wake_fd = -1;
+  }
+  if (state->init_shm_buffer) {
+    wl_buffer_destroy(state->init_shm_buffer);
+    state->init_shm_buffer = nullptr;
+  }
 
   // The panel owns Vulkan objects that reference the display, so it has to go
   // before the display is disconnected.  Shutdown() is safe to call when the
@@ -1436,8 +1634,16 @@ void HostWindow::Destroy() {
   delete state;
 }
 
-uint32_t HostWindow::width() const { return state_ ? state_->width : 0; }
-uint32_t HostWindow::height() const { return state_ ? state_->height : 0; }
+uint32_t HostWindow::width() const {
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
+  return state_->width;
+}
+uint32_t HostWindow::height() const {
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
+  return state_->height;
+}
 bool HostWindow::IsClosed() const { return !state_ || state_->closed; }
 uint32_t HostWindow::BufferScale() const {
   if (!state_ || state_->scale < 1) return 1;
@@ -1446,36 +1652,24 @@ uint32_t HostWindow::BufferScale() const {
 
 void HostWindow::SetTitle(const std::string& title) {
   if (!state_) return;
+  std::lock_guard<std::mutex> lock(state_->wl_dispatch_mu);
   state_->title = title;
   if (state_->toplevel) xdg_toplevel_set_title(state_->toplevel, title.c_str());
 }
 
 void HostWindow::Resize(uint32_t width, uint32_t height) {
   if (!state_ || width == 0 || height == 0) return;
-  // The compositor kills the connection if the buffer is not a whole number of
-  // logical pixels per scale step, so the logical size is snapped here rather
-  // than in the configure handler: this path is also reached by a scale change
-  // and by phx.window.set_geometry, neither of which is a configure.
   SnapToScale(&width, &height, BufferScale());
-  state_->width = width;
-  state_->height = height;
+  {
+    std::lock_guard<std::mutex> lock(state_->overlay_mu);
+    state_->width = width;
+    state_->height = height;
+    state_->overlay_dirty = true;
+  }
   ApplySurfaceGeometry(width, height);
+  WakeOverlay(state_);
 }
 
-// Grows the *surface* without telling the guest.  This is what makes the
-// deferred-resize outline possible: the outline has to be drawn inside the
-// window, and the window is only as large as the buffer we attach.  If the
-// buffer stayed at the old size the new region would belong to the compositor,
-// not to us, and a subsurface (which is clipped to the parent) could not draw
-// there at all -- the user would see the game top-left on black, with no
-// outline anywhere.
-//
-// So during a drag the buffer follows the compositor while state_->width/height
-// stay at the old size.  The guest keeps rendering its old-size frame into the
-// top-left corner of a larger buffer, and the panel dims that and draws the old
-// rectangle on top.  Nothing here changes what HostWindowSize reports, which is
-// the whole point: Unity must not re-create its render target until the drag
-// ends.
 void HostWindow::ResizeSurfaceOnly(uint32_t width, uint32_t height) {
   if (!state_ || width == 0 || height == 0) return;
   SnapToScale(&width, &height, BufferScale());
@@ -1483,24 +1677,29 @@ void HostWindow::ResizeSurfaceOnly(uint32_t width, uint32_t height) {
 }
 
 void HostWindow::ApplySurfaceGeometry(uint32_t width, uint32_t height) {
+  std::lock_guard<std::mutex> lock(state_->wl_dispatch_mu);
   if (state_->egl_window) {
-    // wl_egl_window_resize takes the buffer size in device pixels.  Passing the
-    // logical size here is the bug that keeps a HiDPI window soft: Mesa would
-    // allocate a logical-sized buffer and the compositor would stretch it.
     const int32_t scale = state_->scale > 0 ? state_->scale : 1;
     wl_egl_window_resize(state_->egl_window, static_cast<int>(width) * scale,
                          static_cast<int>(height) * scale, 0, 0);
   }
-  // The opaque region is a surface property with an explicit size, so it has to
-  // track the surface size or the compositor keeps the stale rectangle.
-  ApplyOpaqueRegion(state_);
+  ApplyOpaqueRegionFor(state_, width, height);
 }
 
 void HostWindow::Show() {
   if (!state_ || state_->shown) return;
-  state_->shown = true;
-  // The first buffer commit is what actually maps the toplevel.
-  wl_surface_commit(state_->surface);
+  {
+    std::lock_guard<std::mutex> lock(state_->wl_dispatch_mu);
+    if (state_->shown) return;
+    state_->shown = true;
+    ApplyPendingBufferScale(state_);
+    ApplyBufferTransformLocked(state_);
+    state_->transform_dirty.store(false, std::memory_order_release);
+    AttachInitialBlackBufferLocked(state_);
+    wl_surface_commit(state_->surface);
+    wl_display_flush(state_->display);
+  }
+  MarkOverlayDirty(state_);
 }
 
 void HostWindow::SetFullscreen(bool fullscreen) {
@@ -1568,81 +1767,148 @@ std::string OverlayFontPath() {
   return std::string();
 }
 
-// The panel covers roughly the left third of the window.  Clamped so it stays
-// readable on a small window and never swallows a 4K one.
-int PanelWidthFor(uint32_t window_width) {
+// The panel covers roughly the left third of the window, scaling cleanly with
+// window height while staying capped below half the window width.
+int PanelWidthFor(uint32_t window_width, uint32_t window_height) {
   const int pct = phx::GetConfig().overlay_width_percent;
-  int w = static_cast<int>(window_width) * (pct > 0 ? pct : 34) / 100;
-  if (w < 300) w = 300;
-  if (w > 560) w = 560;
+  const int by_pct = static_cast<int>(window_width) * (pct > 0 ? pct : 34) / 100;
+  const int by_height =
+      static_cast<int>(std::lround(448.0 * static_cast<double>(window_height ? window_height : 720) / 720.0));
+  int w = std::max(by_pct, by_height);
+  const int max_w = std::min(880, std::max(320, static_cast<int>(window_width) * 48 / 100));
+  if (w < 320) w = 320;
+  if (w > max_w) w = max_w;
+  if (window_width > 0 && w > static_cast<int>(window_width)) {
+    w = static_cast<int>(window_width);
+  }
   return w;
 }
 
-// Menu rows.  `kind` drives what the value column shows and what a tap does.
-enum class RowKind { kLogLevel, kRenderDevice, kPerfInfo, kReset, kLanguage };
+// Menu rows.  `kind` drives what the value pill shows and what a tap does.
+enum class RowKind {
+  kFlipMode,
+  kPerfInfo,
+  kLogLevel,
+  kRenderDevice,
+  kLanguage,
+  kReset,
+};
 
 struct MenuRow {
   RowKind kind;
-  const char* label;
+  const char* title;
+  const char* subtitle;
 };
 
 constexpr MenuRow kMenuRows[] = {
-    {RowKind::kLogLevel, "日志级别  LOG LEVEL"},
-    {RowKind::kRenderDevice, "渲染设备  RENDER DEVICE"},
-    {RowKind::kPerfInfo, "性能信息  PERFORMANCE"},
-    {RowKind::kReset, "游戏复位  RESET GAME"},
-    {RowKind::kLanguage, "语言  LANGUAGE"},
+    {RowKind::kFlipMode, "画面与触控翻转", "PC 转板模式 · 即时生效"},
+    {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率与设备"},
+    {RowKind::kLogLevel, "日志级别", "LOG LEVEL · 运行日志"},
+    {RowKind::kRenderDevice, "渲染设备", "RENDERER · 下次启动生效"},
+    {RowKind::kLanguage, "游戏语言", "LANGUAGE · 下次启动生效"},
+    {RowKind::kReset, "重启游戏", "RESTART · 卡死时可强制复位"},
 };
 
 constexpr int kRowCount = static_cast<int>(sizeof(kMenuRows) / sizeof(kMenuRows[0]));
 
-// Colours, matching the game's palette: near-black body, cyan accent, pale text.
-constexpr Rgba kPanelBody = kRgba(8, 10, 14, 232);
-constexpr Rgba kPanelEdge = kRgba(64, 200, 224, 255);
-constexpr Rgba kRowIdle = kRgba(18, 22, 30, 255);
-constexpr Rgba kRowSelected = kRgba(30, 46, 58, 255);
-constexpr Rgba kTextPrimary = kRgba(232, 238, 244, 255);
-constexpr Rgba kTextDim = kRgba(140, 152, 166, 255);
-constexpr Rgba kTextAccent = kRgba(96, 216, 236, 255);
-constexpr Rgba kWarn = kRgba(240, 176, 64, 255);
+// Colours, matching Phigros's signature palette: deep translucent slate-navy,
+// luminous cyan accent, crisp white text, and warm coral for restart.
+constexpr Rgba kPanelBody = kRgba(10, 14, 22, 238);
+constexpr Rgba kPanelEdge = kRgba(56, 214, 240, 255);
+constexpr Rgba kPanelEdgeSoft = kRgba(56, 214, 240, 180);
+constexpr Rgba kCardIdle = kRgba(20, 26, 38, 232);
+constexpr Rgba kCardHover = kRgba(28, 38, 56, 245);
+constexpr Rgba kCardSelected = kRgba(26, 48, 68, 255);
+constexpr Rgba kCardPressed = kRgba(36, 64, 88, 255);
+constexpr Rgba kCardResetIdle = kRgba(44, 24, 28, 235);
+constexpr Rgba kCardResetHover = kRgba(60, 32, 36, 248);
+constexpr Rgba kCardResetSelected = kRgba(72, 36, 40, 255);
+constexpr Rgba kCardBorderIdle = kRgba(42, 54, 74, 180);
+constexpr Rgba kTextPrimary = kRgba(240, 246, 252, 255);
+constexpr Rgba kTextDim = kRgba(148, 163, 184, 255);
+constexpr Rgba kTextAccent = kRgba(86, 224, 246, 255);
+constexpr Rgba kOk = kRgba(72, 224, 156, 255);
+constexpr Rgba kWarn = kRgba(246, 178, 68, 255);
+constexpr Rgba kDanger = kRgba(248, 96, 102, 255);
 
 // Supported UI locales.  zh-CN and zh-SG work when guest g_networkType != 0.
 constexpr const char* kLanguages[] = {"auto", "zh-CN", "zh-TW", "zh-HK", "en-US", "ja-JP", "ko-KR"};
 constexpr int kLanguageCount =
     static_cast<int>(sizeof(kLanguages) / sizeof(kLanguages[0]));
 
-// ---- Panel layout ---------------------------------------------------------
+// ---- Panel layout (in canvas pixels, i.e. native device pixels) -----------
 //
-// The draw pass and the hit test must agree exactly, so both read the same
-// geometry from here instead of each recomputing it.  A hit test that drifts
-// from what was drawn is the classic way to get a button that looks clickable
-// and is not.
-
+// Both rendering and pointer hit testing read this exact same struct so button
+// hits never drift from what is drawn.
 struct PanelLayout {
-  int pad = 22;
-  int rows_top = 0;   // y of the first row slab
-  int row_h = 58;     // slab height
-  int row_gap = 8;    // gap between slabs
-  int row_w = 0;      // slab width
-  int width = 0;      // panel width
-  int height = 0;     // panel height
+  float s = 1.0f;         // canvas pixel scale relative to 720p baseline
+  int width = 0;          // full canvas width (body_w + shadow_w)
+  int height = 0;         // canvas height
+  int shadow_w = 12;      // soft drop shadow strip on the right edge
+  int body_w = 0;         // interactive panel width
+  int pad = 20;
+  int close_x = 0;
+  int close_y = 0;
+  int close_sz = 28;
+  int header_div_y = 0;
+  int rows_top = 0;
+  int row_h = 58;
+  int row_gap = 8;
+  int row_w = 0;
+  int perf_y = 0;
+  int perf_h = 0;
+  bool show_perf_card = false;
+  int footer_y = 0;
 };
 
-// Mirrors the vertical rhythm in OverlayPump(): header, hairline, then rows.
-PanelLayout LayoutFor(int width, int height) {
+PanelLayout LayoutFor(int cv_w, int cv_h, bool show_perf) {
   PanelLayout l;
-  l.width = width;
-  l.height = height;
-  l.row_w = width - 2 * l.pad;
-  int y = l.pad;
-  y += 26 + 4;   // "PHIGROS" at size 26, plus the 2px the draw pass adds
-  y += 14 + 12;  // "启动器 LAUNCHER" at size 14, plus 12px before the hairline
-  y += 14;       // the hairline and the gap under it
-  l.rows_top = y;
+  l.width = cv_w;
+  l.height = cv_h;
+  l.s = std::clamp(static_cast<float>(cv_h) / 720.0f, 0.55f, 4.0f);
+  const float s = l.s;
+
+  l.shadow_w = std::clamp(static_cast<int>(std::lround(12.0f * s)), 4, std::max(4, cv_w / 10));
+  l.body_w = std::max(1, cv_w - l.shadow_w);
+  l.pad = std::max(8, static_cast<int>(std::lround(20.0f * s)));
+  l.row_w = std::max(1, l.body_w - 2 * l.pad);
+
+  l.close_sz = std::max(18, static_cast<int>(std::lround(30.0f * s)));
+  l.close_x = l.body_w - l.pad - l.close_sz;
+  l.close_y = l.pad;
+
+  const int header_h = std::max(40, static_cast<int>(std::lround(60.0f * s)));
+  l.header_div_y = l.pad + header_h;
+  l.rows_top = l.header_div_y + std::max(8, static_cast<int>(std::lround(14.0f * s)));
+
+  const int footer_h = std::max(24, static_cast<int>(std::lround(40.0f * s)));
+  l.footer_y = cv_h - footer_h;
+
+  l.row_gap = std::max(4, static_cast<int>(std::lround(8.0f * s)));
+  const int desired_row_h = static_cast<int>(std::lround(58.0f * s));
+  const int perf_want_h = static_cast<int>(std::lround(132.0f * s));
+  const int perf_gap = std::max(6, static_cast<int>(std::lround(12.0f * s)));
+
+  const int total_avail = std::max(60, l.footer_y - l.rows_top - perf_gap);
+  if (show_perf && total_avail >= kRowCount * static_cast<int>(std::lround(42.0f * s)) +
+                                        (kRowCount - 1) * l.row_gap + perf_want_h + perf_gap) {
+    l.show_perf_card = true;
+    l.perf_h = perf_want_h;
+    const int avail_rows = total_avail - l.perf_h - perf_gap;
+    l.row_h = std::min(desired_row_h,
+                       std::max(28, (avail_rows - (kRowCount - 1) * l.row_gap) / kRowCount));
+    const int rows_bottom = l.rows_top + kRowCount * l.row_h + (kRowCount - 1) * l.row_gap;
+    l.perf_y = rows_bottom + perf_gap;
+  } else {
+    l.show_perf_card = false;
+    l.perf_h = 0;
+    l.perf_y = l.footer_y;
+    l.row_h = std::min(desired_row_h,
+                       std::max(24, (total_avail - (kRowCount - 1) * l.row_gap) / kRowCount));
+  }
   return l;
 }
 
-// Which row a panel-relative pixel lands on, or -1 for "not on a row".
 int RowAt(const PanelLayout& l, int px, int py) {
   if (px < l.pad || px >= l.pad + l.row_w) return -1;
   for (int i = 0; i < kRowCount; ++i) {
@@ -1652,22 +1918,13 @@ int RowAt(const PanelLayout& l, int px, int py) {
   return -1;
 }
 
-// ---- Row actions ----------------------------------------------------------
-//
-// Activation is a pure config mutation plus one side effect, kept separate from
-// drawing so the same code path serves a click and a key press.
-//
-// Two of the five settings only take effect on the next start, and the panel
-// says so in the value column; the rest are live.
+bool CloseButtonHit(const PanelLayout& l, int px, int py) {
+  return px >= l.close_x && px < l.close_x + l.close_sz &&
+         py >= l.close_y && py < l.close_y + l.close_sz;
+}
 
-// Rewrites the whole phx-run process so a wedged game is recovered without the
-// user having to find a terminal.  This is the reason the panel exists at all:
-// the game's own recovery paths cannot help when the guest is stuck, because
-// they run inside the guest.
-//
-// execv() on a failed exec would return into a half-dead process, so this
-// _exits instead of returning.  The overlays' Vulkan objects die with the
-// process, which is fine: a reset is expected to tear everything down.
+// ---- Row actions ----------------------------------------------------------
+
 [[noreturn]] void ResetGame() {
   char exe[4096];
   const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -1677,9 +1934,6 @@ int RowAt(const PanelLayout& l, int px, int py) {
   }
   exe[n] = '\0';
 
-  // Rebuild the argument vector from /proc/self/cmdline, which holds exactly
-  // what this process was started with -- sysroot, data dir, arena size and the
-  // guest program path are all in there, so a reset needs no configuration.
   std::vector<std::string> args;
   {
     const int fd = ::open("/proc/self/cmdline", O_RDONLY);
@@ -1706,9 +1960,6 @@ int RowAt(const PanelLayout& l, int px, int py) {
     ::_exit(70);
   }
 
-  // The command line is already in the form execv wants, so the first entry is
-  // argv[0] and the rest follow.  Rebuilding rather than passing an explicit
-  // argv[0] keeps this from silently dropping a flag a future run.sh adds.
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (std::string& a : args) argv.push_back(a.data());
@@ -1723,42 +1974,19 @@ int RowAt(const PanelLayout& l, int px, int py) {
   ::_exit(70);
 }
 
-// Activates the row at `index`.  Returns false when the index is out of range.
-bool ActivateRow(int index) {
+// Activates the row at `index` (caller holds overlay_mu or runs single-threaded).
+bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
   if (index < 0 || index >= kRowCount) return false;
   phx::Config& cfg = phx::GetConfig();
   const MenuRow& row = kMenuRows[index];
 
   switch (row.kind) {
-    case RowKind::kLogLevel:
-      cfg.log_level = (cfg.log_level + 1) % 4;  // kError..kDebug, wrapping
-      break;
-
-    case RowKind::kRenderDevice: {
-      // Auto -> GPU -> CPU -> DRI #0 -> DRI #1 -> ... -> Auto.  The DRI walk
-      // stops at the number of devices actually present, so the option never
-      // offers an index that cannot work.
-      const std::vector<std::string> devices = phx::ListDriDevices();
-      const int dri_count = static_cast<int>(devices.size());
-      if (cfg.render_device == phx::RenderDevice::kAuto) {
-        cfg.render_device = phx::RenderDevice::kGpu;
-      } else if (cfg.render_device == phx::RenderDevice::kGpu) {
-        cfg.render_device = phx::RenderDevice::kCpu;
-      } else if (cfg.render_device == phx::RenderDevice::kCpu) {
-        if (dri_count > 0) {
-          cfg.render_device = phx::RenderDevice::kDriIndex;
-          cfg.render_dri_index = 0;
-        } else {
-          cfg.render_device = phx::RenderDevice::kAuto;
-        }
-      } else {  // kDriIndex
-        if (cfg.render_dri_index + 1 < dri_count) {
-          ++cfg.render_dri_index;
-        } else {
-          cfg.render_device = phx::RenderDevice::kAuto;
-          cfg.render_dri_index = -1;
-        }
-      }
+    case RowKind::kFlipMode: {
+      const int cur = static_cast<int>(cfg.flip_mode);
+      const int next = (cur + (dir >= 0 ? 1 : 2)) % 3;
+      cfg.flip_mode = static_cast<phx::FlipMode>(next);
+      phx::SetActiveFlipMode(cfg.flip_mode);
+      if (state) state->transform_dirty.store(true, std::memory_order_release);
       break;
     }
 
@@ -1766,28 +1994,77 @@ bool ActivateRow(int index) {
       cfg.show_perf = !cfg.show_perf;
       break;
 
-    case RowKind::kReset:
-      // Save first so the restarted process inherits the settings as they are
-      // now, then hand over to a fresh image.  Nothing after this returns.
-      {
-        std::string why;
-        if (!phx::SaveConfig(&why)) {
-          std::fprintf(stderr, "[phx] overlay: could not save before reset: %s\n",
-                       why.c_str());
+    case RowKind::kLogLevel:
+      cfg.log_level = (cfg.log_level + (dir >= 0 ? 1 : 3)) % 4;
+      break;
+
+    case RowKind::kRenderDevice: {
+      const std::vector<std::string> devices = phx::ListDriDevices();
+      const int dri_count = static_cast<int>(devices.size());
+      if (dir >= 0) {
+        if (cfg.render_device == phx::RenderDevice::kAuto) {
+          cfg.render_device = phx::RenderDevice::kGpu;
+        } else if (cfg.render_device == phx::RenderDevice::kGpu) {
+          cfg.render_device = phx::RenderDevice::kCpu;
+        } else if (cfg.render_device == phx::RenderDevice::kCpu) {
+          if (dri_count > 0) {
+            cfg.render_device = phx::RenderDevice::kDriIndex;
+            cfg.render_dri_index = 0;
+          } else {
+            cfg.render_device = phx::RenderDevice::kAuto;
+          }
+        } else {
+          if (cfg.render_dri_index + 1 < dri_count) {
+            ++cfg.render_dri_index;
+          } else {
+            cfg.render_device = phx::RenderDevice::kAuto;
+            cfg.render_dri_index = -1;
+          }
+        }
+      } else {
+        if (cfg.render_device == phx::RenderDevice::kAuto) {
+          if (dri_count > 0) {
+            cfg.render_device = phx::RenderDevice::kDriIndex;
+            cfg.render_dri_index = dri_count - 1;
+          } else {
+            cfg.render_device = phx::RenderDevice::kCpu;
+          }
+        } else if (cfg.render_device == phx::RenderDevice::kDriIndex) {
+          if (cfg.render_dri_index > 0) {
+            --cfg.render_dri_index;
+          } else {
+            cfg.render_device = phx::RenderDevice::kCpu;
+            cfg.render_dri_index = -1;
+          }
+        } else if (cfg.render_device == phx::RenderDevice::kCpu) {
+          cfg.render_device = phx::RenderDevice::kGpu;
+        } else {
+          cfg.render_device = phx::RenderDevice::kAuto;
         }
       }
-      ResetGame();
+      break;
+    }
 
     case RowKind::kLanguage: {
-      int at = -1;
+      int at = 0;
       for (int i = 0; i < kLanguageCount; ++i) {
         if (cfg.language == kLanguages[i]) {
           at = i;
           break;
         }
       }
-      cfg.language = kLanguages[(at + 1) % kLanguageCount];
+      const int step = dir >= 0 ? 1 : (kLanguageCount - 1);
+      cfg.language = kLanguages[(at + step) % kLanguageCount];
       break;
+    }
+
+    case RowKind::kReset: {
+      std::string why;
+      if (!phx::SaveConfig(&why)) {
+        std::fprintf(stderr, "[phx] overlay: could not save before reset: %s\n",
+                     why.c_str());
+      }
+      ResetGame();
     }
   }
 
@@ -1798,14 +2075,68 @@ bool ActivateRow(int index) {
   return true;
 }
 
+void ReadLogicalSize(WindowState* state, uint32_t* w, uint32_t* h) {
+  if (!state) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state->overlay_mu);
+  if (w) *w = state->width;
+  if (h) *h = state->height;
+}
+
+void HandleOverlayHover(WindowState* state, float norm_x, float norm_y) {
+  if (!state) return;
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    if (!state->overlay_ok || !state->overlay_open || state->width == 0 || state->height == 0) {
+      return;
+    }
+    const int scale = state->scale > 0 ? state->scale : 1;
+    const int panel_log_w = PanelWidthFor(state->width, state->height);
+    const PanelLayout l = LayoutFor(panel_log_w * scale, static_cast<int>(state->height) * scale,
+                                    phx::GetConfig().show_perf);
+    const int px = static_cast<int>(norm_x * static_cast<float>(state->width * scale));
+    const int py = static_cast<int>(norm_y * static_cast<float>(state->height * scale));
+    int new_hover = -1;
+    bool new_hover_close = false;
+    if (px >= 0 && px < l.body_w) {
+      new_hover_close = CloseButtonHit(l, px, py);
+      if (!new_hover_close) new_hover = RowAt(l, px, py);
+    }
+    if (new_hover != state->overlay_hover_row || new_hover_close != state->overlay_hover_close) {
+      state->overlay_hover_row = new_hover;
+      state->overlay_hover_close = new_hover_close;
+      state->overlay_dirty = true;
+      changed = true;
+    }
+  }
+  if (changed) WakeOverlay(state);
+}
+
+void ClearOverlayHover(WindowState* state) {
+  if (!state) return;
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    if (state->overlay_hover_row != -1 || state->overlay_hover_close) {
+      state->overlay_hover_row = -1;
+      state->overlay_hover_close = false;
+      state->overlay_dirty = true;
+      changed = true;
+    }
+  }
+  if (changed) WakeOverlay(state);
+}
+
 }  // namespace
 
 void HostWindow::OverlayInitOnce(const char* font_path) {
   if (!state_ || state_->overlay_tried) return;
   state_->overlay_tried = true;
 
-  // No subcompositor means no in-window panel.  Not an error worth failing
-  // over: the game runs fine without it.
   if (!state_->subcompositor) {
     state_->overlay_error = "compositor has no wl_subcompositor";
     std::fprintf(stderr, "[phx] overlay: disabled (%s)\n", state_->overlay_error.c_str());
@@ -1820,7 +2151,6 @@ void HostWindow::OverlayInitOnce(const char* font_path) {
   }
 
   auto canvas = std::make_unique<platform::Canvas>();
-  // A missing font degrades to a text-less menu; it must not stop the game.
   std::string font_why;
   const bool font_ok = canvas->Init(font_path ? font_path : "", &font_why);
   if (!font_ok) {
@@ -1833,7 +2163,7 @@ void HostWindow::OverlayInitOnce(const char* font_path) {
   desc.parent_surface = state_->surface;
   desc.subcompositor = state_->subcompositor;
   desc.compositor = state_->compositor;
-  desc.width = PanelWidthFor(state_->width);
+  desc.width = PanelWidthFor(state_->width, state_->height);
   desc.height = static_cast<int>(state_->height);
   desc.scale = static_cast<int>(BufferScale());
   if (!vk->Init(desc, &why)) {
@@ -1842,47 +2172,35 @@ void HostWindow::OverlayInitOnce(const char* font_path) {
     return;
   }
 
-  canvas->Resize(desc.width, desc.height);
+  canvas->Resize(desc.width * desc.scale, desc.height * desc.scale);
   state_->overlay_canvas = std::move(canvas);
   state_->overlay_vk = std::move(vk);
   state_->overlay_ok = true;
   state_->overlay_open = phx::GetConfig().overlay_open;
-  // Map the subsurface when the persisted state says the panel is open.
-  // OverlayVulkan::Init() deliberately leaves the subsurface unmapped ("call
-  // SetVisible(true) to map it"), so without this a panel that was saved open
-  // comes back initialised but invisible.
+  state_->overlay_dirty = true;
   if (state_->overlay_open) state_->overlay_vk->SetVisible(true);
   std::fprintf(stderr,
-               "[phx] overlay: ready (%dx%d logical, scale %d, device '%s'%s, font %s)\n",
-               desc.width, desc.height, desc.scale, state_->overlay_vk->device_name().c_str(),
+               "[phx] overlay: ready (%dx%d logical, %dx%d buffer, scale %d, device '%s'%s, font %s)\n",
+               desc.width, desc.height, desc.width * desc.scale, desc.height * desc.scale,
+               desc.scale, state_->overlay_vk->device_name().c_str(),
                state_->overlay_vk->is_software() ? " SOFTWARE" : "", font_ok ? "ok" : "missing");
 }
 
-// Keeps the panel subsurface the right size for what the window is doing.
-//
-// Idle: the panel is a left-docked column, PanelWidthFor() wide and as tall as
-// the window.  During a resize drag it has to become the WHOLE window, because
-// the outline it draws is a rectangle inside the window at the game's frozen
-// size -- a panel that stayed docked would hide the very rectangle it is
-// drawing, and the rest of the window would be the frozen game on a stretched
-// buffer.
-//
-// OverlayVulkan::Resize() rebuilds the swapchain and the canvas texture, so the
-// canvas is resized here too: Present() takes the canvas pixels and its
-// dimensions, and a stale canvas size would be uploaded into the new texture.
 void HostWindow::NoteFramePresented() {
   if (!state_) return;
   state_->first_frame_presented = true;
+  state_->first_frame_atomic.store(true, std::memory_order_release);
 
   const int64_t now = MonoNs();
+  state_->last_swap_atomic_ns.store(now, std::memory_order_release);
+
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
   if (state_->swap_last_ns != 0) {
     const int64_t delta = now - state_->swap_last_ns;
-    // Ignore nonsense: a resume from suspend, or a debugger stop.
     if (delta > 500000 && delta < 1000000000) {
       if (state_->swap_period_ema_ns == 0) {
         state_->swap_period_ema_ns = delta;
       } else {
-        // 1/32 weight: fast enough to show a real drop, slow enough to be legible.
         state_->swap_period_ema_ns = (state_->swap_period_ema_ns * 31 + delta) / 32;
       }
       if (delta > state_->swap_window_worst_ns) state_->swap_window_worst_ns = delta;
@@ -1890,8 +2208,6 @@ void HostWindow::NoteFramePresented() {
   }
   state_->swap_last_ns = now;
 
-  // One-second window for the worst frame, so a single hitch from ten minutes ago
-  // does not stay on screen forever.
   if (state_->swap_window_start_ns == 0) state_->swap_window_start_ns = now;
   if (now - state_->swap_window_start_ns >= 1000000000) {
     state_->swap_worst_ns = state_->swap_window_worst_ns;
@@ -1900,155 +2216,781 @@ void HostWindow::NoteFramePresented() {
   }
 }
 
+namespace {
+
+void DispatchWaylandLocked(WindowState* state) {
+  if (!state || !state->display) return;
+  std::lock_guard<std::mutex> lock(state->wl_dispatch_mu);
+  while (wl_display_prepare_read(state->display) != -1) {
+    struct pollfd pfd = {wl_display_get_fd(state->display), POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, 0);
+    if (ready > 0 && (pfd.revents & POLLIN)) {
+      if (wl_display_read_events(state->display) < 0) {
+        std::fprintf(stderr, "[phx] window: lost the compositor connection\n");
+        return;
+      }
+    } else {
+      wl_display_cancel_read(state->display);
+      break;
+    }
+    wl_display_dispatch_pending(state->display);
+  }
+  wl_display_dispatch_pending(state->display);
+  wl_display_flush(state->display);
+}
+
+void CheckResizeSettle(WindowState* state) {
+  if (!state) return;
+  bool should_commit = false;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    if (state->resize_pending && state->pending_last_ns != 0) {
+      const int64_t quiet_ns = MonoNs() - state->pending_last_ns;
+      if (quiet_ns >= ResizeSettleNs()) should_commit = true;
+    }
+  }
+  if (should_commit) {
+    char why[64];
+    std::snprintf(why, sizeof why, "settled after %lld ms",
+                  static_cast<long long>(ResizeSettleNs() / 1000000));
+    CommitPendingResize(state, why);
+  }
+}
+
+void DrawResizePreviewOnOverlay(WindowState* state) {
+  if (!state || !state->overlay_canvas || !state->overlay_vk) return;
+  platform::Canvas& cv = *state->overlay_canvas;
+  const int w = cv.width();
+  const int h = cv.height();
+  if (w <= 0 || h <= 0) return;
+
+  uint32_t cur_w = 0, cur_h = 0, pend_w = 0, pend_h = 0, raw_w = 0, raw_h = 0;
+  int scale = 1;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    cur_w = state->width;
+    cur_h = state->height;
+    pend_w = state->pending_width;
+    pend_h = state->pending_height;
+    raw_w = state->pending_raw_width;
+    raw_h = state->pending_raw_height;
+    scale = state->scale > 0 ? state->scale : 1;
+  }
+
+  const int gw = static_cast<int>(cur_w) * scale;
+  const int gh = static_cast<int>(cur_h) * scale;
+  const int sw = w;
+  const int sh = h;
+  const int tw = static_cast<int>(pend_w) * scale;
+  const int th = static_cast<int>(pend_h) * scale;
+  const bool clamped = pend_w != raw_w || pend_h != raw_h;
+
+  cv.Clear(kRgba(0, 0, 0, 0));
+
+  const Rgba veil = kRgba(4, 8, 14, 165);
+  if (gh < sh) cv.FillRect(0, gh, sw, sh - gh, veil);
+  if (gw < sw) cv.FillRect(gw, 0, sw - gw, gh < sh ? gh : sh, veil);
+
+  const int stroke = std::max(2, 2 * scale);
+  if (gw > 0 && gh > 0) {
+    cv.StrokeRect(0, 0, gw, gh, stroke, kPanelEdge);
+  }
+
+  if (clamped && tw > 0 && th > 0) {
+    const int dash = 10 * scale;
+    const int step = 18 * scale;
+    for (int x = 0; x < tw; x += step) {
+      cv.FillRect(x, 0, dash, stroke, kWarn);
+      cv.FillRect(x, th - stroke, dash, stroke, kWarn);
+    }
+    for (int y = 0; y < th; y += step) {
+      cv.FillRect(0, y, stroke, dash, kWarn);
+      cv.FillRect(tw - stroke, y, stroke, dash, kWarn);
+    }
+  }
+
+  const float s = std::clamp(static_cast<float>(sh) / 720.0f, 0.65f, 4.0f);
+  const int pad = static_cast<int>(std::lround(24.0f * s));
+  const int box_w = std::min(std::max(180, gw - 2 * pad), static_cast<int>(std::lround(420.0f * s)));
+  const int box_h = static_cast<int>(std::lround((clamped ? 186.0f : 156.0f) * s));
+  cv.FillRoundedRect(pad, pad, box_w, box_h, static_cast<int>(std::lround(10.0f * s)),
+                     kRgba(10, 14, 22, 224));
+  cv.StrokeRoundedRect(pad, pad, box_w, box_h, static_cast<int>(std::lround(10.0f * s)),
+                       std::max(1, static_cast<int>(std::lround(1.5f * s))), kPanelEdgeSoft);
+
+  const int ip = static_cast<int>(std::lround(16.0f * s));
+  int y = pad + ip;
+  char line[160];
+
+  const int f_title = static_cast<int>(std::lround(22.0f * s));
+  const int f_body = static_cast<int>(std::lround(17.0f * s));
+  const int f_dim = static_cast<int>(std::lround(14.0f * s));
+
+  std::snprintf(line, sizeof line, "调整窗口  RESIZE");
+  cv.DrawText(pad + ip, y + cv.Ascent(f_title), line, kTextAccent, f_title);
+  y += cv.LineHeight(f_title) + static_cast<int>(std::lround(8.0f * s));
+
+  std::snprintf(line, sizeof line, "当前  %ux%u", cur_w, cur_h);
+  cv.DrawText(pad + ip, y + cv.Ascent(f_body), line, kTextPrimary, f_body);
+  y += cv.LineHeight(f_body) + static_cast<int>(std::lround(5.0f * s));
+
+  std::snprintf(line, sizeof line, "目标  %ux%u  (%.3f)", pend_w, pend_h,
+                pend_h ? static_cast<double>(pend_w) / static_cast<double>(pend_h) : 0.0);
+  cv.DrawText(pad + ip, y + cv.Ascent(f_body), line, clamped ? kWarn : kTextAccent, f_body);
+  y += cv.LineHeight(f_body) + static_cast<int>(std::lround(5.0f * s));
+
+  std::snprintf(line, sizeof line, "拖动  %ux%u", raw_w, raw_h);
+  cv.DrawText(pad + ip, y + cv.Ascent(f_dim), line, kTextDim, f_dim);
+  y += cv.LineHeight(f_dim) + static_cast<int>(std::lround(6.0f * s));
+
+  if (clamped) {
+    cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "比例已钳制 / aspect clamped", kWarn, f_dim);
+    y += cv.LineHeight(f_dim) + static_cast<int>(std::lround(4.0f * s));
+  }
+  cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "松手后生效 / applies on release", kTextDim, f_dim);
+}
+
+void DrawTextEllipsis(platform::Canvas& cv, int x, int y, int max_w, const char* utf8,
+                      Rgba color, int size_px) {
+  if (!utf8 || max_w <= 0) return;
+  if (cv.MeasureText(utf8, size_px) <= max_w) {
+    cv.DrawText(x, y, utf8, color, size_px);
+    return;
+  }
+  std::string s(utf8);
+  while (!s.empty()) {
+    // Pop one UTF-8 codepoint from the end.
+    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0u) == 0x80u) {
+      s.pop_back();
+    }
+    if (!s.empty()) s.pop_back();
+    const std::string cand = s + "...";
+    if (cv.MeasureText(cand.c_str(), size_px) <= max_w) {
+      cv.DrawText(x, y, cand.c_str(), color, size_px);
+      return;
+    }
+  }
+}
+
+void DrawMenuOnOverlay(WindowState* state) {
+  if (!state || !state->overlay_canvas || !state->overlay_vk) return;
+  platform::Canvas& cv = *state->overlay_canvas;
+  const int w = cv.width();
+  const int h = cv.height();
+  if (w <= 0 || h <= 0) return;
+
+  phx::Config cfg;
+  uint32_t win_w = 0, win_h = 0;
+  int hover_row = -1, press_row = -1, scale = 1;
+  bool hover_close = false, press_close = false;
+  int64_t period_ema = 0, worst_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    cfg = phx::GetConfig();
+    win_w = state->width;
+    win_h = state->height;
+    hover_row = state->overlay_hover_row;
+    press_row = state->overlay_press_row;
+    hover_close = state->overlay_hover_close;
+    press_close = state->overlay_press_close;
+    scale = state->scale > 0 ? state->scale : 1;
+    period_ema = state->swap_period_ema_ns;
+    worst_ns = state->swap_worst_ns;
+  }
+
+  const int64_t now_ns = MonoNs();
+  const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
+  const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
+  const bool stalled = first_frame && last_swap > 0 && (now_ns - last_swap > 1500000000LL);
+
+  const PanelLayout lay = LayoutFor(w, h, cfg.show_perf);
+  const float s = lay.s;
+  const int pad = lay.pad;
+  const int body_w = lay.body_w;
+
+  // Clear full subsurface transparent so the right-side drop shadow blends cleanly.
+  cv.Clear(kRgba(0, 0, 0, 0));
+
+  // Panel glass body + top luminous strip + right cyan border + right drop shadow.
+  cv.FillRect(0, 0, body_w, h, kPanelBody);
+  cv.FillRect(0, 0, body_w, std::max(2, static_cast<int>(std::lround(3.0f * s))), kPanelEdge);
+  const int edge_w = std::max(1, static_cast<int>(std::lround(2.0f * s)));
+  cv.FillRect(body_w - edge_w, 0, edge_w, h, kPanelEdgeSoft);
+  if (lay.shadow_w > 0) {
+    cv.FillRectHGradient(body_w, 0, lay.shadow_w, h, kRgba(0, 0, 0, 120), kRgba(0, 0, 0, 0));
+  }
+
+  // ---- Header ----
+  const int f_brand = std::max(14, static_cast<int>(std::lround(26.0f * s)));
+  const int f_sub = std::max(10, static_cast<int>(std::lround(13.5f * s)));
+  const int f_badge = std::max(10, static_cast<int>(std::lround(13.0f * s)));
+
+  const int brand_end_x =
+      cv.DrawText(pad, pad + cv.Ascent(f_brand), "PHIGROS", kTextAccent, f_brand);
+
+  // Status badge next to brand wordmark.
+  const char* status_text = !first_frame ? "启动中" : (stalled ? "已卡死!" : "运行中");
+  const Rgba status_fg = !first_frame ? kWarn : (stalled ? kDanger : kOk);
+  const Rgba status_bg =
+      !first_frame ? kRgba(60, 44, 16, 220)
+                   : (stalled ? kRgba(72, 22, 26, 235) : kRgba(18, 52, 42, 220));
+  const int sb_pad_x = std::max(6, static_cast<int>(std::lround(9.0f * s)));
+  const int sb_h = std::max(16, static_cast<int>(std::lround(22.0f * s)));
+  const int sb_dot = std::max(3, static_cast<int>(std::lround(3.5f * s)));
+  const int sb_text_w = cv.MeasureText(status_text, f_badge);
+  const int sb_w = sb_pad_x * 2 + sb_dot * 2 + static_cast<int>(std::lround(6.0f * s)) + sb_text_w;
+  const int sb_x = brand_end_x + static_cast<int>(std::lround(12.0f * s));
+  const int sb_y = pad + std::max(0, (cv.LineHeight(f_brand) - sb_h) / 2);
+  if (sb_x + sb_w + static_cast<int>(std::lround(8.0f * s)) < lay.close_x) {
+    cv.FillRoundedRect(sb_x, sb_y, sb_w, sb_h, sb_h / 2, status_bg);
+    cv.FillCircle(sb_x + sb_pad_x + sb_dot, sb_y + sb_h / 2, sb_dot, status_fg);
+    const int ty = sb_y + (sb_h - cv.LineHeight(f_badge)) / 2 + cv.Ascent(f_badge);
+    cv.DrawText(sb_x + sb_pad_x + sb_dot * 2 + static_cast<int>(std::lround(6.0f * s)), ty,
+                status_text, status_fg, f_badge);
+  }
+
+  // Subtitle below brand.
+  const int sub_y = pad + cv.LineHeight(f_brand) + static_cast<int>(std::lround(2.0f * s));
+  cv.DrawText(pad, sub_y + cv.Ascent(f_sub), "LINUX 启动器控制面板", kTextDim, f_sub);
+
+  // Close [×] button in header top-right.
+  const int close_rad = std::max(4, static_cast<int>(std::lround(7.0f * s)));
+  const Rgba close_bg = press_close ? kRgba(70, 90, 115, 255)
+                                    : (hover_close ? kRgba(45, 62, 84, 255) : kRgba(24, 32, 46, 230));
+  cv.FillRoundedRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz, close_rad, close_bg);
+  cv.StrokeRoundedRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz, close_rad,
+                       std::max(1, static_cast<int>(std::lround(1.0f * s))),
+                       hover_close ? kPanelEdge : kCardBorderIdle);
+  const int f_close = std::max(12, static_cast<int>(std::lround(18.0f * s)));
+  const int x_w = cv.MeasureText("×", f_close);
+  cv.DrawText(lay.close_x + (lay.close_sz - x_w) / 2,
+              lay.close_y + (lay.close_sz - cv.LineHeight(f_close)) / 2 + cv.Ascent(f_close) -
+                  static_cast<int>(std::lround(1.5f * s)),
+              "×", hover_close ? kTextPrimary : kTextDim, f_close);
+
+  cv.FillRectHGradient(pad, lay.header_div_y, lay.row_w,
+                       std::max(1, static_cast<int>(std::lround(1.5f * s))), kPanelEdge,
+                       kRgba(56, 214, 240, 20));
+
+  // ---- Menu Cards ----
+  const int row_h = lay.row_h;
+  const int card_rad = std::max(5, static_cast<int>(std::lround(10.0f * s)));
+  const int f_label = std::max(12, static_cast<int>(std::lround(18.0f * s)));
+  const int f_row_sub = std::max(9, static_cast<int>(std::lround(12.5f * s)));
+  const int f_pill = std::max(11, static_cast<int>(std::lround(15.0f * s)));
+  const int selected_row = ((cfg.overlay_row % kRowCount) + kRowCount) % kRowCount;
+
+  for (int i = 0; i < kRowCount; ++i) {
+    const MenuRow& row = kMenuRows[i];
+    const int ry = lay.rows_top + i * (row_h + lay.row_gap);
+    const bool selected = (selected_row == i);
+    const bool hovered = (hover_row == i);
+    const bool pressed = (press_row == i);
+    const bool is_reset = (row.kind == RowKind::kReset);
+
+    Rgba card_bg = is_reset ? kCardResetIdle : kCardIdle;
+    if (pressed) {
+      card_bg = is_reset ? kRgba(92, 42, 48, 255) : kCardPressed;
+    } else if (selected) {
+      card_bg = is_reset ? kCardResetSelected : kCardSelected;
+    } else if (hovered) {
+      card_bg = is_reset ? kCardResetHover : kCardHover;
+    }
+
+    cv.FillRoundedRect(pad, ry, lay.row_w, row_h, card_rad, card_bg);
+    const Rgba border_col =
+        selected ? (is_reset ? kDanger : kPanelEdge)
+                 : (hovered ? (is_reset ? kWarn : kPanelEdgeSoft) : kCardBorderIdle);
+    const int border_t = std::max(1, static_cast<int>(std::lround((selected ? 1.8f : 1.0f) * s)));
+    cv.StrokeRoundedRect(pad, ry, lay.row_w, row_h, card_rad, border_t, border_col);
+
+    // Left luminous accent bar on selected row.
+    if (selected) {
+      const int bar_w = std::max(3, static_cast<int>(std::lround(4.0f * s)));
+      const int bar_pad = std::max(6, static_cast<int>(std::lround(10.0f * s)));
+      cv.FillRoundedRect(pad + std::max(2, static_cast<int>(std::lround(3.0f * s))), ry + bar_pad,
+                         bar_w, std::max(8, row_h - 2 * bar_pad), bar_w / 2,
+                         is_reset ? kDanger : kPanelEdge);
+    }
+
+    const int text_x = pad + static_cast<int>(std::lround(16.0f * s));
+    const int lh_label = cv.LineHeight(f_label);
+    const int lh_sub = cv.LineHeight(f_row_sub);
+    const bool show_sub = row_h >= lh_label + lh_sub + static_cast<int>(std::lround(10.0f * s));
+    if (show_sub) {
+      const int block_h = lh_label + lh_sub + static_cast<int>(std::lround(2.0f * s));
+      const int top_y = ry + (row_h - block_h) / 2;
+      cv.DrawText(text_x, top_y + cv.Ascent(f_label), row.title, kTextPrimary, f_label);
+      cv.DrawText(text_x, top_y + lh_label + static_cast<int>(std::lround(2.0f * s)) + cv.Ascent(f_row_sub),
+                  row.subtitle, is_reset && stalled ? kWarn : kTextDim, f_row_sub);
+    } else {
+      cv.DrawText(text_x, ry + (row_h - lh_label) / 2 + cv.Ascent(f_label), row.title,
+                  kTextPrimary, f_label);
+    }
+
+    // Right-aligned control (toggle switch or crisp value pill).
+    const int right_pad = static_cast<int>(std::lround(14.0f * s));
+    if (row.kind == RowKind::kPerfInfo) {
+      const int sw_w = std::max(34, static_cast<int>(std::lround(48.0f * s)));
+      const int sw_h = std::max(18, static_cast<int>(std::lround(26.0f * s)));
+      const int sw_x = pad + lay.row_w - right_pad - sw_w;
+      const int sw_y = ry + (row_h - sw_h) / 2;
+      const Rgba track = cfg.show_perf ? kRgba(34, 152, 180, 255) : kRgba(44, 54, 70, 255);
+      cv.FillRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2, track);
+      cv.StrokeRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2,
+                           std::max(1, static_cast<int>(std::lround(1.0f * s))),
+                           cfg.show_perf ? kPanelEdge : kCardBorderIdle);
+      const int knob_r = std::max(6, (sw_h - static_cast<int>(std::lround(6.0f * s))) / 2);
+      const int knob_cx = cfg.show_perf ? (sw_x + sw_w - sw_h / 2) : (sw_x + sw_h / 2);
+      cv.FillCircle(knob_cx, sw_y + sw_h / 2, knob_r,
+                    cfg.show_perf ? kTextPrimary : kRgba(175, 188, 204, 255));
+    } else {
+      std::string pill_text;
+      Rgba pill_bg = kRgba(30, 40, 56, 240);
+      Rgba pill_fg = kTextAccent;
+      Rgba pill_border = kCardBorderIdle;
+
+      switch (row.kind) {
+        case RowKind::kFlipMode:
+          if (cfg.flip_mode == phx::FlipMode::kRotate180) {
+            pill_text = "180° 转板";
+            pill_bg = kRgba(22, 86, 108, 255);
+            pill_fg = kTextPrimary;
+            pill_border = kPanelEdge;
+          } else if (cfg.flip_mode == phx::FlipMode::kFlipVertical) {
+            pill_text = "上下镜像";
+            pill_bg = kRgba(22, 86, 108, 255);
+            pill_fg = kTextPrimary;
+            pill_border = kPanelEdge;
+          } else {
+            pill_text = "关闭 OFF";
+            pill_fg = kTextDim;
+          }
+          break;
+        case RowKind::kLogLevel:
+          pill_text = phx::LogLevelName(cfg.log_level);
+          break;
+        case RowKind::kRenderDevice:
+          pill_text = phx::RenderDeviceName(cfg.render_device);
+          if (cfg.render_device == phx::RenderDevice::kDriIndex) {
+            pill_text += " #" + std::to_string(cfg.render_dri_index);
+          }
+          break;
+        case RowKind::kLanguage:
+          pill_text = cfg.language == "auto" ? ("auto (" + phx::EffectiveLanguage() + ")")
+                                             : phx::EffectiveLanguage();
+          break;
+        case RowKind::kReset:
+          pill_text = "立即重启 ↻";
+          pill_bg = kRgba(136, 46, 52, 245);
+          pill_fg = kTextPrimary;
+          pill_border = kDanger;
+          break;
+        case RowKind::kPerfInfo:
+          break;
+      }
+
+      const int px_pad = std::max(8, static_cast<int>(std::lround(12.0f * s)));
+      const int pill_h = std::max(22, static_cast<int>(std::lround(30.0f * s)));
+      const int tw = cv.MeasureText(pill_text.c_str(), f_pill);
+      const int pill_w = tw + 2 * px_pad;
+      const int pill_x = pad + lay.row_w - right_pad - pill_w;
+      const int pill_y = ry + (row_h - pill_h) / 2;
+      const int pill_rad = std::max(5, static_cast<int>(std::lround(7.0f * s)));
+      cv.FillRoundedRect(pill_x, pill_y, pill_w, pill_h, pill_rad, pill_bg);
+      cv.StrokeRoundedRect(pill_x, pill_y, pill_w, pill_h, pill_rad,
+                           std::max(1, static_cast<int>(std::lround(1.0f * s))), pill_border);
+      cv.DrawText(pill_x + px_pad,
+                  pill_y + (pill_h - cv.LineHeight(f_pill)) / 2 + cv.Ascent(f_pill),
+                  pill_text.c_str(), pill_fg, f_pill);
+    }
+  }
+
+  // ---- Performance Card ----
+  if (lay.show_perf_card) {
+    const int py = lay.perf_y;
+    const int ph = lay.perf_h;
+    cv.FillRoundedRect(pad, py, lay.row_w, ph, card_rad, kRgba(14, 19, 30, 228));
+    cv.StrokeRoundedRect(pad, py, lay.row_w, ph, card_rad,
+                         std::max(1, static_cast<int>(std::lround(1.0f * s))), kCardBorderIdle);
+
+    const int f_perf = std::max(10, static_cast<int>(std::lround(14.5f * s)));
+    const int lh = cv.LineHeight(f_perf);
+    const int p_pad_x = static_cast<int>(std::lround(14.0f * s));
+    const int p_pad_y = static_cast<int>(std::lround(12.0f * s));
+    int my = py + p_pad_y;
+
+    const int32_t hz = state->window ? state->window->DisplayedRefreshHz() : 0;
+    const int32_t fps =
+        period_ema > 0 ? static_cast<int32_t>(std::min<int64_t>(1000, 1000000000LL / period_ema))
+                       : 0;
+    const int32_t worst =
+        worst_ns > 0 ? static_cast<int32_t>(worst_ns / 1000000LL) : 0;
+
+    char buf1[128], buf2[128];
+    if (stalled) {
+      std::snprintf(buf1, sizeof buf1, "帧率  已阻塞 (%.1fs)",
+                    static_cast<double>(now_ns - last_swap) / 1e9);
+      cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, kDanger, f_perf);
+    } else if (fps > 0) {
+      std::snprintf(buf1, sizeof buf1, "帧率  %d FPS · %dms", fps, worst);
+      cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, fps < 50 ? kWarn : kOk, f_perf);
+    } else {
+      cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), "帧率  等待首帧...", kTextDim, f_perf);
+    }
+    if (hz > 0) {
+      std::snprintf(buf2, sizeof buf2, "刷新率  %d Hz", hz);
+    } else {
+      std::snprintf(buf2, sizeof buf2, "刷新率  未知");
+    }
+    const int hz_w = cv.MeasureText(buf2, f_perf);
+    cv.DrawText(pad + lay.row_w - p_pad_x - hz_w, my + cv.Ascent(f_perf), buf2, kTextDim, f_perf);
+    my += lh + static_cast<int>(std::lround(6.0f * s));
+
+    std::snprintf(buf1, sizeof buf1, "窗口  %ux%u @%dx", win_w, win_h, scale);
+    cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, kTextPrimary, f_perf);
+    std::snprintf(buf2, sizeof buf2, "翻转  %s", phx::FlipModeName(cfg.flip_mode));
+    const int flip_w = cv.MeasureText(buf2, f_perf);
+    cv.DrawText(pad + lay.row_w - p_pad_x - flip_w, my + cv.Ascent(f_perf), buf2,
+                cfg.flip_mode == phx::FlipMode::kNone ? kTextDim : kTextAccent, f_perf);
+    my += lh + static_cast<int>(std::lround(6.0f * s));
+
+    const int max_line_w = std::max(40, lay.row_w - 2 * p_pad_x);
+    std::snprintf(buf1, sizeof buf1, "GPU  %s", state->overlay_vk->device_name().c_str());
+    DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1,
+                     state->overlay_vk->is_software() ? kWarn : kTextDim, f_perf);
+    my += lh + static_cast<int>(std::lround(6.0f * s));
+
+    std::snprintf(buf1, sizeof buf1, "机型  %s", phx::EffectiveDeviceModel().c_str());
+    DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1, kTextDim,
+                     f_perf);
+  }
+
+  // ---- Footer ----
+  const int f_foot = std::max(10, static_cast<int>(std::lround(13.5f * s)));
+  cv.FillRect(pad, lay.footer_y, lay.row_w, 1, kRgba(42, 54, 74, 180));
+  const int fy = lay.footer_y + (h - lay.footer_y - cv.LineHeight(f_foot)) / 2 + cv.Ascent(f_foot);
+  cv.DrawText(pad, fy, "↑↓ 选择   ←→ / Enter / 点击 确认   TAB / Esc 关闭", kTextDim, f_foot);
+}
+
+void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_periodic_tick,
+                         int64_t* next_tick_ms) {
+  *need_quick_retry = false;
+  *want_periodic_tick = false;
+  *next_tick_ms = 100;
+  if (!state || !state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
+
+  bool open = false;
+  bool resize_pending = false;
+  bool dirty = false;
+  bool retry = false;
+  bool show_perf = false;
+  uint32_t want_w = 0, want_h = 0;
+  int scale = 1;
+  int64_t last_perf_ns = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    open = state->overlay_open;
+    resize_pending = state->resize_pending;
+    dirty = state->overlay_dirty;
+    retry = state->overlay_retry_present;
+    show_perf = phx::GetConfig().show_perf;
+    scale = state->scale > 0 ? state->scale : 1;
+    last_perf_ns = state->overlay_last_perf_ns;
+    if (resize_pending) {
+      want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
+      want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
+    } else {
+      want_w = static_cast<uint32_t>(PanelWidthFor(state->width, state->height));
+      want_h = state->height;
+    }
+  }
+
+  const bool should_be_visible = open || resize_pending;
+  if (state->overlay_vk->visible() != should_be_visible) {
+    state->overlay_vk->SetVisible(should_be_visible);
+    if (should_be_visible) dirty = true;
+  }
+  if (!should_be_visible) {
+    std::lock_guard<std::mutex> lock(state->overlay_mu);
+    state->overlay_retry_present = false;
+    return;
+  }
+
+  if (want_w > 0 && want_h > 0 &&
+      (static_cast<int>(want_w) != state->overlay_vk->width() ||
+       static_cast<int>(want_h) != state->overlay_vk->height() ||
+       scale != state->overlay_vk->scale())) {
+    std::string why;
+    if (state->overlay_vk->Resize(static_cast<int>(want_w), static_cast<int>(want_h), scale, &why)) {
+      state->overlay_canvas->Resize(static_cast<int>(want_w) * scale,
+                                    static_cast<int>(want_h) * scale);
+      dirty = true;
+    }
+  }
+
+  const int64_t now = MonoNs();
+  constexpr int64_t kPerfPeriodNs = 250 * 1000 * 1000LL;  // 4 Hz stats refresh
+  bool perf_tick = false;
+  if (open && !resize_pending) {
+    *want_periodic_tick = true;
+    const int64_t elapsed = now - last_perf_ns;
+    if (elapsed >= kPerfPeriodNs) {
+      perf_tick = show_perf || state->first_frame_atomic.load(std::memory_order_relaxed);
+      *next_tick_ms = 250;
+    } else {
+      *next_tick_ms = std::max<int64_t>(10, (kPerfPeriodNs - elapsed) / 1000000LL);
+    }
+  }
+
+  if (dirty || perf_tick) {
+    if (resize_pending) {
+      DrawResizePreviewOnOverlay(state);
+    } else {
+      DrawMenuOnOverlay(state);
+    }
+    state->overlay_vk->MarkDirty();
+    {
+      std::lock_guard<std::mutex> lock(state->overlay_mu);
+      state->overlay_dirty = false;
+      state->overlay_last_perf_ns = now;
+    }
+  }
+
+  if (dirty || perf_tick || retry) {
+    platform::Canvas& cv = *state->overlay_canvas;
+    const bool presented = state->overlay_vk->Present(cv.pixels(), cv.width(), cv.height());
+    {
+      std::lock_guard<std::mutex> lock(state->overlay_mu);
+      state->overlay_retry_present = !presented;
+    }
+    if (!presented) *need_quick_retry = true;
+  }
+}
+
+void OverlayThreadMain(WindowState* state) {
+  while (state && !state->stop_overlay_thread.load(std::memory_order_acquire)) {
+    DispatchWaylandLocked(state);
+    CheckResizeSettle(state);
+
+    bool need_quick_retry = false;
+    bool want_periodic_tick = false;
+    int64_t next_tick_ms = 100;
+    PumpOverlayOnThread(state, &need_quick_retry, &want_periodic_tick, &next_tick_ms);
+
+    struct pollfd pfds[2];
+    int nfds = 0;
+    const int wl_fd = state->display ? wl_display_get_fd(state->display) : -1;
+    if (wl_fd >= 0) {
+      pfds[nfds].fd = wl_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      ++nfds;
+    }
+    if (state->wake_fd >= 0) {
+      pfds[nfds].fd = state->wake_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      ++nfds;
+    }
+    const int timeout_ms =
+        need_quick_retry ? 4 : (want_periodic_tick ? static_cast<int>(next_tick_ms) : 50);
+    if (nfds > 0) {
+      ::poll(pfds, static_cast<nfds_t>(nfds), timeout_ms);
+      if (state->wake_fd >= 0) {
+        uint64_t val = 0;
+        while (::read(state->wake_fd, &val, sizeof(val)) > 0) {}
+      }
+    } else {
+      struct timespec ts {
+        0, static_cast<long>(timeout_ms) * 1000000L
+      };
+      ::nanosleep(&ts, nullptr);
+    }
+  }
+}
+
+}  // namespace
+
 int32_t HostWindow::MeasuredFps() const {
-  if (!state_ || state_->swap_period_ema_ns <= 0) return 0;
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
+  if (state_->swap_period_ema_ns <= 0) return 0;
   const int64_t hz = 1000000000 / state_->swap_period_ema_ns;
   return hz > 1000 ? 1000 : static_cast<int32_t>(hz);
 }
 
 int32_t HostWindow::WorstFrameMs() const {
-  if (!state_ || state_->swap_worst_ns <= 0) return 0;
+  if (!state_) return 0;
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
+  if (state_->swap_worst_ns <= 0) return 0;
   return static_cast<int32_t>(state_->swap_worst_ns / 1000000);
 }
 
 void HostWindow::OverlaySyncToSurface() {
   if (!state_ || !state_->overlay_ok || !state_->overlay_vk) return;
-
-  const uint32_t scale = BufferScale();
-  uint32_t want_w;
-  uint32_t want_h;
-  if (state_->resize_pending) {
-    // The window is already at the compositor's size (ResizeSurfaceOnly), so the
-    // panel has to span all of it.
-    want_w = state_->pending_raw_width ? state_->pending_raw_width : state_->width;
-    want_h = state_->pending_raw_height ? state_->pending_raw_height : state_->height;
-  } else {
-    want_w = static_cast<uint32_t>(PanelWidthFor(state_->width));
-    want_h = state_->height;
-  }
-  if (want_w == 0 || want_h == 0) return;
-  if (static_cast<int>(want_w) == state_->overlay_vk->width() &&
-      static_cast<int>(want_h) == state_->overlay_vk->height() &&
-      static_cast<int>(scale) == state_->overlay_vk->scale()) {
-    return;
-  }
-
-  std::string why;
-  if (!state_->overlay_vk->Resize(static_cast<int>(want_w), static_cast<int>(want_h),
-                                  static_cast<int>(scale), &why)) {
-    // A failed swapchain rebuild is not fatal: the panel simply keeps its old
-    // size, and the game is unaffected.
-    std::fprintf(stderr, "[phx] overlay: resize to %ux%u failed (%s)\n", want_w, want_h,
-                 why.c_str());
-    return;
-  }
-  if (state_->overlay_canvas) {
-    state_->overlay_canvas->Resize(static_cast<int>(want_w), static_cast<int>(want_h));
-  }
-  std::fprintf(stderr, "[phx] overlay: resized to %ux%u (scale %u)%s\n", want_w, want_h, scale,
-               state_->resize_pending ? ", drag preview" : "");
+  MarkOverlayDirty(state_);
 }
-
 
 void HostWindow::OverlaySetOpen(bool open) {
   if (!state_) return;
-  state_->overlay_open = open;
-  if (state_->overlay_vk) state_->overlay_vk->SetVisible(open);
-  phx::GetConfig().overlay_open = open;
-  std::string why;
-  if (!phx::SaveConfig(&why)) {
-    std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
+  {
+    std::lock_guard<std::mutex> lock(state_->overlay_mu);
+    state_->overlay_open = open;
+    state_->overlay_press_row = -1;
+    state_->overlay_press_close = false;
+    state_->overlay_pointer_captured = false;
+    state_->overlay_dirty = true;
+    phx::GetConfig().overlay_open = open;
+    std::string why;
+    if (!phx::SaveConfig(&why)) {
+      std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
+    }
   }
+  WakeOverlay(state_);
 }
 
-bool HostWindow::OverlayIsOpen() const { return state_ && state_->overlay_open; }
+bool HostWindow::OverlayIsOpen() const {
+  if (!state_) return false;
+  std::lock_guard<std::mutex> lock(state_->overlay_mu);
+  return state_->overlay_open;
+}
 
 bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y) {
-  // Closed or unavailable panel consumes nothing: the game must see the tap.
-  if (!state_ || !state_->overlay_ok || !state_->overlay_open) return false;
-  if (!state_->overlay_canvas) return false;
-  if (state_->width == 0 || state_->height == 0) return false;
+  if (!state_) return false;
+  bool consumed = false;
+  bool should_wake = false;
+  bool toggle_close = false;
 
-  const PanelLayout l = LayoutFor(state_->overlay_canvas->width(),
-                                  state_->overlay_canvas->height());
-  const int px = static_cast<int>(norm_x * static_cast<float>(state_->width));
-  const int py = static_cast<int>(norm_y * static_cast<float>(state_->height));
-  const int row = RowAt(l, px, py);
+  {
+    std::lock_guard<std::mutex> lock(state_->overlay_mu);
+    if (!state_->overlay_ok || !state_->overlay_open) return false;
+    if (!state_->overlay_canvas || state_->width == 0 || state_->height == 0) return false;
 
-  // Anything inside the panel's column is consumed, whether or not it hit a
-  // row.  Without this a tap on the panel's blank area would fall through to the
-  // game and, for example, start a chart the player did not mean to start.
-  if (px < 0 || px >= l.width) return false;
+    const int scale = state_->scale > 0 ? state_->scale : 1;
+    const int panel_log_w = PanelWidthFor(state_->width, state_->height);
+    const PanelLayout l = LayoutFor(panel_log_w * scale, static_cast<int>(state_->height) * scale,
+                                    phx::GetConfig().show_perf);
+    const int px = static_cast<int>(norm_x * static_cast<float>(state_->width * scale));
+    const int py = static_cast<int>(norm_y * static_cast<float>(state_->height * scale));
+    const bool inside_panel = (px >= 0 && px < l.body_w);
 
-  // Select on press, activate on release, and only when press and release land
-  // on the same row -- the usual "drag off to cancel" behaviour.
-  if (action == 0 /*down*/) {
-    if (row >= 0) {
-      phx::GetConfig().overlay_row = row;
-      std::string why;
-      phx::SaveConfig(&why);
+    if (!inside_panel && !state_->overlay_pointer_captured) {
+      return false;
     }
-    state_->overlay_press_row = row;
+    consumed = true;
+
+    const bool hit_close = inside_panel && CloseButtonHit(l, px, py);
+    const int row = (inside_panel && !hit_close) ? RowAt(l, px, py) : -1;
+
+    if (action == 0 /*down*/) {
+      state_->overlay_pointer_captured = true;
+      state_->overlay_press_close = hit_close;
+      state_->overlay_press_row = row;
+      state_->overlay_hover_close = hit_close;
+      state_->overlay_hover_row = row;
+      if (row >= 0) {
+        phx::GetConfig().overlay_row = row;
+        std::string why;
+        phx::SaveConfig(&why);
+      }
+      state_->overlay_dirty = true;
+      should_wake = true;
+    } else if (action == 1 /*up*/) {
+      const int pressed_row = state_->overlay_press_row;
+      const bool pressed_close = state_->overlay_press_close;
+      state_->overlay_press_row = -1;
+      state_->overlay_press_close = false;
+      state_->overlay_pointer_captured = false;
+      state_->overlay_hover_close = hit_close;
+      state_->overlay_hover_row = row;
+      if (pressed_close && hit_close) {
+        toggle_close = true;
+      } else if (row >= 0 && row == pressed_row) {
+        ActivateRowLocked(state_, row, 1);
+      }
+      state_->overlay_dirty = true;
+      should_wake = true;
+    } else if (action == 2 /*move*/) {
+      if (state_->overlay_hover_row != row || state_->overlay_hover_close != hit_close) {
+        state_->overlay_hover_row = row;
+        state_->overlay_hover_close = hit_close;
+        state_->overlay_dirty = true;
+        should_wake = true;
+      }
+    } else if (action == 3 /*cancel*/) {
+      state_->overlay_press_row = -1;
+      state_->overlay_press_close = false;
+      state_->overlay_pointer_captured = false;
+      state_->overlay_dirty = true;
+      should_wake = true;
+    }
+  }
+
+  if (toggle_close) {
+    OverlaySetOpen(false);
     return true;
   }
-  if (action == 1 /*up*/) {
-    const int pressed = state_->overlay_press_row;
-    state_->overlay_press_row = -1;
-    if (row >= 0 && row == pressed) ActivateRow(row);
-    return true;
-  }
-  if (action == 2 /*move*/) return true;
-  if (action == 3 /*cancel*/) {
-    state_->overlay_press_row = -1;
-    return true;
-  }
-  return true;
+  if (should_wake) WakeOverlay(state_);
+  return consumed;
 }
 
 bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   if (!state_) return false;
-  // When the panel is closed, Esc requests window close so the player can
-  // exit without reaching for the title bar (as documented in README).
-  if (!state_->overlay_open && keycode == kEvdevKeyEsc) {
+  bool is_open = false;
+  bool is_ok = false;
+  {
+    std::lock_guard<std::mutex> lock(state_->overlay_mu);
+    is_open = state_->overlay_open;
+    is_ok = state_->overlay_ok;
+  }
+
+  if (!is_open && keycode == kEvdevKeyEsc) {
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) state_->closed = true;
     return true;
   }
-  if (!state_->overlay_ok) return false;
-  // TAB toggles regardless of whether the panel is currently showing, and is
-  // consumed either way so it never reaches the game.
+  if (!is_ok) return false;
   if (keycode == kEvdevKeyTab) {
-    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) OverlaySetOpen(!state_->overlay_open);
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) OverlaySetOpen(!is_open);
     return true;
   }
-  // Everything below only means something while the panel is open.
-  if (!state_->overlay_open) return false;
-  if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;  // swallow the release
+  if (!is_open) return false;
+  if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return true;
 
-  phx::Config& cfg = phx::GetConfig();
-  const int row = cfg.overlay_row % kRowCount;
-  switch (keycode) {
-    case kEvdevKeyUp:
-      cfg.overlay_row = (row + kRowCount - 1) % kRowCount;
-      break;
-    case kEvdevKeyDown:
-      cfg.overlay_row = (row + 1) % kRowCount;
-      break;
-    case kEvdevKeyEnter:
-    case kEvdevKeySpace:
-      ActivateRow(row);
-      break;
-    case kEvdevKeyEsc:
-      OverlaySetOpen(false);
-      break;
-    default:
-      // An unrecognised key while the panel is open is not forwarded, so the
-      // game does not react to typing meant for the menu.
-      return true;
+  if (keycode == kEvdevKeyEsc) {
+    OverlaySetOpen(false);
+    return true;
   }
-  std::string why;
-  if (!phx::SaveConfig(&why)) {
-    std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
+
+  {
+    std::lock_guard<std::mutex> lock(state_->overlay_mu);
+    phx::Config& cfg = phx::GetConfig();
+    const int row = ((cfg.overlay_row % kRowCount) + kRowCount) % kRowCount;
+    switch (keycode) {
+      case kEvdevKeyUp:
+        cfg.overlay_row = (row + kRowCount - 1) % kRowCount;
+        break;
+      case kEvdevKeyDown:
+        cfg.overlay_row = (row + 1) % kRowCount;
+        break;
+      case kEvdevKeyLeft:
+        ActivateRowLocked(state_, row, -1);
+        break;
+      case kEvdevKeyRight:
+      case kEvdevKeyEnter:
+      case kEvdevKeySpace:
+        ActivateRowLocked(state_, row, 1);
+        break;
+      default:
+        return true;
+    }
+    state_->overlay_dirty = true;
+    std::string why;
+    if (!phx::SaveConfig(&why)) {
+      std::fprintf(stderr, "[phx] overlay: could not save settings: %s\n", why.c_str());
+    }
   }
+  WakeOverlay(state_);
   return true;
 }
 
@@ -2056,303 +2998,30 @@ std::string HostWindow::OverlayError() const {
   return state_ ? state_->overlay_error : std::string("no window");
 }
 
-// Draws the deferred-resize preview over the whole window.
-//
-// What the user asked for: on a size change do not resize the game in place;
-// show the outline of the window the game currently has, inside the window, and
-// do not let that outline scale with the window.  Apply the legal size only
-// when the pointer is released.
-//
-// So this draws, in surface coordinates (the window is already the compositor's
-// size thanks to ResizeSurfaceOnly, while the game keeps rendering at
-// state_->width x state_->height into the top-left corner):
-//
-//   1. a dim veil over everything outside the game's rectangle, which is what
-//      makes the frozen game readable as "this is where the game is" rather
-//      than "the picture is broken";
-//   2. a crisp outline exactly on the game's rectangle -- the pre-resize
-//      outline, in window pixels, so it does NOT stretch with the window;
-//   3. the outline of what the commit will actually apply, in a different
-//      colour when the compositor's size is not legal and had to be clamped,
-//      so the user can see the difference between "what you dragged to" and
-//      "what you will get";
-//   4. a text block with the current size, the target size and whether the
-//      target was clamped.
-//
-// The whole frame is opaque enough to be legible but the veil is translucent so
-// the user can still see the game they are re-framing.
 void HostWindow::DrawResizePreview() {
-  platform::Canvas& cv = *state_->overlay_canvas;
-  const int w = cv.width();
-  const int h = cv.height();
-  if (w <= 0 || h <= 0) return;
-
-  // The game's rectangle: its buffer is state_->width x state_->height and it
-  // lands in the top-left corner of the (possibly larger) surface buffer.
-  const int gw = static_cast<int>(state_->width);
-  const int gh = static_cast<int>(state_->height);
-
-  // The surface is the compositor's raw size; the canvas is that size too
-  // because OverlaySyncToSurface made the subsurface full-window.
-  const int sw = w;
-  const int sh = h;
-
-  cv.Clear(kRgba(0, 0, 0, 0));
-
-  // Veil the four bands outside the game rectangle.  Filling four rectangles
-  // rather than clearing to a veil keeps the game area completely untouched.
-  const Rgba veil = kRgba(0, 0, 0, 150);
-  if (gh < sh) cv.FillRect(0, gh, sw, sh - gh, veil);
-  if (gw < sw) cv.FillRect(gw, 0, sw - gw, gh < sh ? gh : sh, veil);
-
-  // The pre-resize outline: exactly the game's rectangle, 1:1 in window pixels.
-  if (gw > 0 && gh > 0) {
-    cv.StrokeRect(0, 0, gw, gh, 2, kPanelEdge);
-  }
-
-  // What the commit will apply.  Differs from the raw size only when the aspect
-  // band or the min/max clamp had to change it.
-  const int tw = static_cast<int>(state_->pending_width);
-  const int th = static_cast<int>(state_->pending_height);
-  const bool clamped =
-      tw != static_cast<int>(state_->pending_raw_width) ||
-      th != static_cast<int>(state_->pending_raw_height);
-  if (clamped && tw > 0 && th > 0) {
-    // Dashed, because a solid second rectangle would read as "this is the game".
-    for (int x = 0; x < tw; x += 16) {
-      cv.FillRect(x, 0, 8, 2, kWarn);
-      cv.FillRect(x, th - 2, 8, 2, kWarn);
-    }
-    for (int y = 0; y < th; y += 16) {
-      cv.FillRect(0, y, 2, 8, kWarn);
-      cv.FillRect(tw - 2, y, 2, 8, kWarn);
-    }
-  }
-
-  // Readout, placed inside the game rectangle so it is never clipped by a
-  // window the user has dragged very small.
-  const int pad = 22;
-  int y = pad;
-  char line[160];
-  std::snprintf(line, sizeof line, "调整窗口  RESIZE");
-  cv.DrawText(pad, y, line, kTextAccent, 20);
-  y += cv.LineHeight(20) + 10;
-
-  std::snprintf(line, sizeof line, "当前 current  %dx%d", gw, gh);
-  cv.DrawText(pad, y, line, kTextPrimary, 15);
-  y += cv.LineHeight(15) + 6;
-
-  std::snprintf(line, sizeof line, "目标 target   %dx%d  (%.3f)", tw, th,
-                th ? static_cast<double>(tw) / static_cast<double>(th) : 0.0);
-  cv.DrawText(pad, y, line, clamped ? kWarn : kTextAccent, 15);
-  y += cv.LineHeight(15) + 6;
-
-  std::snprintf(line, sizeof line, "拖动 drag     %dx%d", sw, sh);
-  cv.DrawText(pad, y, line, kTextDim, 13);
-  y += cv.LineHeight(13) + 10;
-
-  if (clamped) {
-    cv.DrawText(pad, y, "比例超出范围，已钳制 / aspect clamped to the allowed band", kWarn, 13);
-    y += cv.LineHeight(13) + 6;
-  }
-  cv.DrawText(pad, y, "松手后生效 / applies on release", kTextDim, 13);
-
-  state_->overlay_vk->MarkDirty();
-  state_->overlay_vk->Present(cv.pixels(), w, h);
+  DrawResizePreviewOnOverlay(state_);
 }
 
 void HostWindow::OverlayPump() {
-  if (!state_ || !state_->overlay_ok) return;
-  if (!state_->overlay_canvas || !state_->overlay_vk) return;
-  // During a resize drag the preview has to be visible whether or not the menu
-  // is open: it is the only thing telling the user what size they are going to
-  // get, and they did not ask for it by opening the menu.
-  if (!state_->overlay_open && !state_->resize_pending) return;
-  if (state_->resize_pending) {
-    DrawResizePreview();
-    return;
-  }
-
-  platform::Canvas& cv = *state_->overlay_canvas;
-  const int w = cv.width();
-  const int h = cv.height();
-  if (w <= 0 || h <= 0) return;
-
-  cv.Clear(kPanelBody);
-
-  // Header: the game's own wordmark style, then a hairline.
-  const PanelLayout lay = LayoutFor(w, h);
-  const int pad = lay.pad;
-  int y = pad;
-  cv.DrawText(pad, y, "PHIGROS", kTextAccent, 26);
-  y += cv.LineHeight(26) + 2;
-  cv.DrawText(pad, y, "启动器  LAUNCHER", kTextDim, 14);
-  y += cv.LineHeight(14) + 12;
-  cv.HLine(pad, y, w - 2 * pad, kPanelEdge);
-  y += 14;
-  // LayoutFor() recomputes this independently; asserting they agree is what
-  // keeps a hit test from silently drifting away from what was drawn.
-  y = lay.rows_top;
-
-  phx::Config& cfg = phx::GetConfig();
-
-  // Rows.  Each is a slab with a label and a value; the selected row is
-  // highlighted so navigation is visible.
-  const int row_h = lay.row_h;
-  for (int i = 0; i < kRowCount; ++i) {
-    const MenuRow& row = kMenuRows[i];
-    const int ry = y + i * (row_h + lay.row_gap);
-    const bool selected = (cfg.overlay_row % kRowCount) == i;
-    cv.FillRect(pad, ry, lay.row_w, row_h, selected ? kRowSelected : kRowIdle);
-    if (selected) cv.StrokeRect(pad, ry, lay.row_w, row_h, 2, kPanelEdge);
-
-    cv.DrawText(pad + 12, ry + 8, row.label, kTextPrimary, 15);
-
-    std::string value;
-    Rgba value_colour = kTextAccent;
-    switch (row.kind) {
-      case RowKind::kLogLevel:
-        value = phx::LogLevelName(cfg.log_level);
-        break;
-      case RowKind::kRenderDevice: {
-        value = phx::RenderDeviceName(cfg.render_device);
-        if (cfg.render_device == phx::RenderDevice::kDriIndex) {
-          value += " #" + std::to_string(cfg.render_dri_index);
-        }
-        value += "  (下次启动生效 / next start)";
-        break;
-      }
-      case RowKind::kPerfInfo:
-        value = cfg.show_perf ? "显示 / shown" : "隐藏 / hidden";
-        break;
-      case RowKind::kReset:
-        value = "立即执行 / run now";
-        value_colour = kWarn;
-        break;
-      case RowKind::kLanguage:
-        value = phx::EffectiveLanguage();
-        if (cfg.language != "auto") value += "  (fixed)";
-        value += "  (下次启动生效 / next start)";
-        break;
-    }
-    cv.DrawText(pad + 12, ry + 32, value.c_str(), value_colour, 13);
-  }
-
-  y += kRowCount * (row_h + lay.row_gap) + 6;
-
-  // Performance block: what the user asked for.  These are host-side numbers, so
-  // they keep working when the guest is wedged -- which is the point.
-  if (cfg.show_perf) {
-    cv.HLine(pad, y, w - 2 * pad, kRgba(40, 48, 60, 255));
-    y += 12;
-    // DisplayedRefreshHz() rather than PresentedRefreshNs(): the latter is 0
-    // whenever the compositor does not implement wp_presentation.
-    const int32_t hz = DisplayedRefreshHz();
-    char line[160];
-    std::snprintf(line, sizeof line, "窗口 window  %ux%u  scale %u", state_->width,
-                  state_->height, BufferScale());
-    cv.DrawText(pad, y, line, kTextDim, 13);
-    y += cv.LineHeight(13) + 4;
-    if (hz > 0) {
-      std::snprintf(line, sizeof line, "刷新 refresh  %d Hz", hz);
-    } else {
-      std::snprintf(line, sizeof line, "刷新 refresh  未知 / unknown");
-    }
-    cv.DrawText(pad, y, line, kTextDim, 13);
-    y += cv.LineHeight(13) + 4;
-
-    // The measured cadence is what the player feels; the nominal rate above is
-    // what the display is capable of.  They differ exactly when the game is not
-    // keeping up, which is the interesting case.
-    const int32_t fps = MeasuredFps();
-    const int32_t worst = WorstFrameMs();
-    if (fps > 0) {
-      std::snprintf(line, sizeof line, "帧率 fps  %d  (最慢 worst %d ms)", fps, worst);
-      // Amber when well under 60: expected on llvmpipe, a warning on a real GPU.
-      cv.DrawText(pad, y, line, fps < 50 ? kWarn : kTextDim, 13);
-      y += cv.LineHeight(13) + 4;
-    }
-    std::snprintf(line, sizeof line, "设备 device  %s",
-                  state_->overlay_vk->device_name().c_str());
-    cv.DrawText(pad, y, line, state_->overlay_vk->is_software() ? kWarn : kTextDim, 13);
-    y += cv.LineHeight(13) + 4;
-    std::snprintf(line, sizeof line, "机型 model  %s", phx::EffectiveDeviceModel().c_str());
-    cv.DrawText(pad, y, line, kTextDim, 13);
-    y += cv.LineHeight(13) + 8;
-  }
-
-  // Footer hint, with the navigation keys spelled out because the panel is
-  // reachable by mouse and by keyboard and the mouse path has no affordance.
-  cv.HLine(pad, h - 40, w - 2 * pad, kRgba(40, 48, 60, 255));
-  cv.DrawText(pad, h - 32, "↑↓ 选择  Enter 确认  TAB 关闭", kTextDim, 12);
-
-  state_->overlay_vk->MarkDirty();
-  // Present() is documented never to block and never to crash; a false return
-  // just means the frame was not shown, which is not worth logging every time.
-  state_->overlay_vk->Present(cv.pixels(), w, h);
+  bool dummy1 = false, dummy2 = false;
+  int64_t dummy3 = 0;
+  PumpOverlayOnThread(state_, &dummy1, &dummy2, &dummy3);
 }
 
 void HostWindow::Dispatch() {
   if (!state_ || !state_->display) return;
-  // dispatch_pending() only drains events that have ALREADY been read off the
-  // socket into the queue.  Nothing else in this process reads the socket
-  // except WaitForFrame, and that only while a frame callback is outstanding,
-  // so a compositor configure (a resize, a scale change) could sit unread
-  // indefinitely and the window would appear to ignore every resize request.
-  //
-  // The documented non-blocking idiom is prepare_read -> poll -> read_events /
-  // cancel_read -> dispatch_pending.  read_events() on its own is only valid
-  // after a successful prepare_read(), which is why the naive version silently
-  // did nothing.  This never blocks the guest's render thread, and it is safe
-  // because there is no separate event thread: both this and WaitForFrame run on
-  // the guest thread, so nothing else can be inside wl_display_dispatch.
-  while (wl_display_prepare_read(state_->display) != -1) {
-    struct pollfd pfd = {wl_display_get_fd(state_->display), POLLIN, 0};
-    int ready = ::poll(&pfd, 1, 0);
-    if (ready > 0 && (pfd.revents & POLLIN)) {
-      if (wl_display_read_events(state_->display) < 0) {
-        std::fprintf(stderr, "[phx] window: lost the compositor connection\n");
-        return;
-      }
-    } else {
-      wl_display_cancel_read(state_->display);
-      break;
-    }
-    wl_display_dispatch_pending(state_->display);
-  }
-  wl_display_dispatch_pending(state_->display);
-  wl_display_flush(state_->display);
-
-  // Settle fallback for the deferred resize.
-  //
-  // This is NOT a rare edge case: when a compositor grabs the pointer for its
-  // own resize handle (sway, KWin and mutter all do), the client never receives
-  // the button release that would normally end the drag, so waiting for one
-  // would leave the window stuck at its old size forever.  A quiet period after
-  // the last configure is the only signal available, which is why the timer
-  // lives here rather than in a pointer handler.
-  //
-  // 400 ms is long enough that a human pausing mid-drag does not trigger it, and
-  // short enough that letting go of the handle feels immediate.
-  if (state_->resize_pending && state_->pending_last_ns != 0) {
-    const int64_t quiet_ns = MonoNs() - state_->pending_last_ns;
-    if (quiet_ns >= ResizeSettleNs()) {
-      char why[64];
-      std::snprintf(why, sizeof why, "settled after %lld ms",
-                    static_cast<long long>(ResizeSettleNs() / 1000000));
-      CommitPendingResize(state_, why);
-    }
-  }
+  DispatchWaylandLocked(state_);
+  CheckResizeSettle(state_);
+  ApplyPendingSurfaceChangesOnRenderThread(state_);
 }
 
 void HostWindow::RequestFrame() {
   if (!state_ || !state_->display || !state_->surface) return;
+  std::lock_guard<std::mutex> lock(state_->wl_dispatch_mu);
   WindowState* state = state_;
   if (state->frame_callback) return;
   state->frame_callback = wl_surface_frame(state->surface);
   wl_callback_add_listener(state->frame_callback, &kFrameListener, state);
-  // Ask for a presentation timestamp too.  The feedback object destroys itself
-  // after it delivers "presented" or "discarded", so it needs no bookkeeping.
   if (state->presentation) {
     struct wp_presentation_feedback* feedback =
         wp_presentation_feedback(state->presentation, state->surface);
@@ -2371,14 +3040,12 @@ int HostWindow::WaitForFrame(int64_t timeout_ns) {
 
   const int64_t deadline = MonoNs() + timeout_ns;
   while (state->frame_pending && !state->closed) {
-    // Poll the socket instead of blocking in wl_display_dispatch() so a
-    // compositor that stops answering cannot wedge the guest's render thread.
+    DispatchWaylandLocked(state);
+    if (!state->frame_pending || state->closed) break;
     const int64_t left = deadline - MonoNs();
     if (left <= 0) {
       std::fprintf(stderr, "[phx] window: no frame callback within %lldms\n",
                    static_cast<long long>(timeout_ns / 1000000));
-      // Report the frame as presented anyway; the alternative (returning an
-      // error) would make the guest re-create its surface.
       state->frame_pending = false;
       if (state->frame_callback) {
         wl_callback_destroy(state->frame_callback);
@@ -2387,20 +3054,19 @@ int HostWindow::WaitForFrame(int64_t timeout_ns) {
       return -1;
     }
     struct pollfd pfd = {wl_display_get_fd(state->display), POLLIN, 0};
-    int ready = ::poll(&pfd, 1, static_cast<int>(left / 1000000 + 1));
+    const int wait_ms = static_cast<int>(std::min<int64_t>(left / 1000000 + 1, 8));
+    const int ready = ::poll(&pfd, 1, wait_ms);
     if (ready < 0) {
       if (errno == EINTR) continue;
       return -1;
     }
-    if (ready == 0) continue;
-    if (wl_display_dispatch(state->display) < 0) {
-      std::fprintf(stderr, "[phx] window: lost the compositor connection\n");
-      return -1;
-    }
   }
   if (state->closed) return -1;
-  ArmFifoBarrier(state);
-  state->frame_done = false;
+  {
+    std::lock_guard<std::mutex> lock(state->wl_dispatch_mu);
+    ArmFifoBarrier(state);
+    state->frame_done = false;
+  }
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_last_swapped = this;

@@ -757,10 +757,24 @@ struct OverlayVulkan::Impl {
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = ChooseCompositeAlpha(caps);
-    // FIFO is the only present mode Vulkan requires every implementation to
-    // support, and it never tears.  Anything else (MAILBOX/IMMEDIATE) is a
-    // nice-to-have the overlay does not need.
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    if (Vk().GetPhysicalDeviceSurfacePresentModesKHR != nullptr) {
+      uint32_t pm_count = 0;
+      if (Vk().GetPhysicalDeviceSurfacePresentModesKHR(phys, surface_khr, &pm_count, nullptr) ==
+              VK_SUCCESS &&
+          pm_count > 0) {
+        std::vector<VkPresentModeKHR> modes(pm_count);
+        if (Vk().GetPhysicalDeviceSurfacePresentModesKHR(phys, surface_khr, &pm_count,
+                                                         modes.data()) == VK_SUCCESS) {
+          for (VkPresentModeKHR m : modes) {
+            if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+              sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+              break;
+            }
+          }
+        }
+      }
+    }
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = swapchain;  // VK_NULL_HANDLE on the first create
 
@@ -1036,6 +1050,7 @@ struct OverlayVulkan::Impl {
     if (r != VK_SUCCESS) return FailAfter("vkBindBufferMemory(vertex)", r, why);
     r = Vk().MapMemory(device, vertex_memory, 0, VK_WHOLE_SIZE, 0, &vertex_map);
     if (r != VK_SUCCESS) return FailAfter("vkMapMemory(vertex)", r, why);
+    WriteVertices();
     return true;
   }
 
@@ -1260,38 +1275,49 @@ struct OverlayVulkan::Impl {
   // ------------------------------------------------------------- upload/draw
   // Copies `pixels` into the texture and records whatever commands that needs.
   // Called only from Present(), with the frame command buffer already open.
-  bool UploadCanvas(const uint8_t* pixels, VkCommandBuffer cmd_buf) {
-    // The canvas is in *logical* pixels; the texture and the swapchain are in
-    // buffer pixels (logical * scale).  So the upload replicates each canvas
-    // texel scale x scale times: that keeps sampling exactly 1:1 with the
-    // swapchain texels (no filtered scaling needed) and, more importantly, it
-    // never reads past the end of the caller's w*h*4 byte buffer.
-    const int sw_px = width;
-    const int sw_py = height;
+  bool UploadCanvas(const uint8_t* pixels, int src_w, int src_h, VkCommandBuffer cmd_buf) {
     const int w = buf_w;
     const int h = buf_h;
-    if (pixels == nullptr || w <= 0 || h <= 0 || sw_px <= 0 || sw_py <= 0) {
+    if (pixels == nullptr || w <= 0 || h <= 0 || src_w <= 0 || src_h <= 0) {
       return false;
     }
-    const int sx = w / sw_px > 0 ? w / sw_px : 1;
-    const int sy = h / sw_py > 0 ? h / sw_py : 1;
-    const size_t src_row_bytes = static_cast<size_t>(sw_px) * 4u;
+    const bool native_1to1 = (src_w == w && src_h == h);
+    const size_t src_row_bytes = static_cast<size_t>(src_w) * 4u;
     const size_t dst_row_bytes = static_cast<size_t>(w) * 4u;
-    scaled_row_.resize(dst_row_bytes);
-    uint8_t* scaled = scaled_row_.data();
 
-    // Build one horizontally scaled row, then repeat it sy times.  With scale 1
-    // this degenerates into a straight memcpy of every row.
-    auto fill_row = [&](int src_y) {
-      const uint8_t* src = pixels + static_cast<size_t>(src_y) * src_row_bytes;
-      if (sx == 1) {
-        std::memcpy(scaled, src, src_row_bytes);
+    auto copy_scaled_or_direct = [&](uint8_t* dst, size_t dst_pitch) {
+      if (native_1to1) {
+        if (dst_pitch == dst_row_bytes) {
+          std::memcpy(dst, pixels, dst_row_bytes * static_cast<size_t>(h));
+        } else {
+          for (int y = 0; y < h; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * dst_pitch,
+                        pixels + static_cast<size_t>(y) * src_row_bytes, dst_row_bytes);
+          }
+        }
         return;
       }
-      for (int x = 0; x < w; ++x) {
-        const int sxp = x / sx;
-        std::memcpy(scaled + static_cast<size_t>(x) * 4u,
-                    src + static_cast<size_t>(sxp) * 4u, 4u);
+      const int sx = w / src_w > 0 ? w / src_w : 1;
+      const int sy = h / src_h > 0 ? h / src_h : 1;
+      scaled_row_.resize(dst_row_bytes);
+      uint8_t* scaled = scaled_row_.data();
+      int cached_src_y = -1;
+      for (int y = 0; y < h; ++y) {
+        const int src_y = std::min(y / sy, src_h - 1);
+        if (src_y != cached_src_y) {
+          const uint8_t* src = pixels + static_cast<size_t>(src_y) * src_row_bytes;
+          if (sx == 1) {
+            std::memcpy(scaled, src, src_row_bytes);
+          } else {
+            for (int x = 0; x < w; ++x) {
+              const int sxp = std::min(x / sx, src_w - 1);
+              std::memcpy(scaled + static_cast<size_t>(x) * 4u,
+                          src + static_cast<size_t>(sxp) * 4u, 4u);
+            }
+          }
+          cached_src_y = src_y;
+        }
+        std::memcpy(dst + static_cast<size_t>(y) * dst_pitch, scaled, dst_row_bytes);
       }
     };
 
@@ -1299,16 +1325,7 @@ struct OverlayVulkan::Impl {
       if (tex_map == nullptr) return false;
       auto* dst = static_cast<uint8_t*>(tex_map);
       if (tex_row_pitch < dst_row_bytes) return false;
-      int cached_src_y = -1;
-      for (int y = 0; y < h; ++y) {
-        const int src_y = y / sy;
-        if (src_y != cached_src_y) {
-          fill_row(src_y);
-          cached_src_y = src_y;
-        }
-        std::memcpy(dst + static_cast<size_t>(y) * tex_row_pitch, scaled,
-                    dst_row_bytes);
-      }
+      copy_scaled_or_direct(dst, static_cast<size_t>(tex_row_pitch));
       VkImageMemoryBarrier ib{};
       ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
       ib.oldLayout = tex_layout;
@@ -1332,17 +1349,7 @@ struct OverlayVulkan::Impl {
     if (tex_map == nullptr || staging == VK_NULL_HANDLE) return false;
     const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
     if (bytes > staging_size) return false;
-    auto* staging_dst = static_cast<uint8_t*>(tex_map);
-    int cached_src_y = -1;
-    for (int y = 0; y < h; ++y) {
-      const int src_y = y / sy;
-      if (src_y != cached_src_y) {
-        fill_row(src_y);
-        cached_src_y = src_y;
-      }
-      std::memcpy(staging_dst + static_cast<size_t>(y) * dst_row_bytes, scaled,
-                  dst_row_bytes);
-    }
+    copy_scaled_or_direct(static_cast<uint8_t*>(tex_map), dst_row_bytes);
 
     VkImageMemoryBarrier to_dst{};
     to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1724,7 +1731,9 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
   std::lock_guard<std::mutex> lock(d.mu);
   if (!d.ready) return false;
   if (pixels == nullptr) return false;
-  if (width != d.width || height != d.height) {
+  const bool is_buf_size = (width == d.buf_w && height == d.buf_h);
+  const bool is_log_size = (width == d.width && height == d.height);
+  if (!is_buf_size && !is_log_size) {
     d.err = "Present: canvas size does not match the overlay size";
     return false;
   }
@@ -1801,21 +1810,8 @@ bool OverlayVulkan::Present(const uint8_t* pixels, int width, int height) {
     return false;
   }
 
-  d.WriteVertices();
-  {
-    // Host writes (vertices + canvas) must be visible to the GPU before the
-    // command buffer that reads them is submitted.
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-    Vk().CmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_HOST_BIT,
-                            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, nullptr, 0,
-                            nullptr);
-  }
-
   if (d.dirty) {
-    if (!d.UploadCanvas(pixels, d.cmd)) {
+    if (!d.UploadCanvas(pixels, width, height, d.cmd)) {
       d.err = "Present: canvas upload failed";
       Vk().EndCommandBuffer(d.cmd);
       return false;
@@ -1915,8 +1911,7 @@ bool OverlayVulkan::Resize(int width, int height, int scale, std::string* why) {
   d.scale = new_scale;
   d.buf_w = new_buf_w;
   d.buf_h = new_buf_h;
-  if (d.surface != nullptr && new_scale != 1 &&
-      wl_surface_get_version(d.surface) >= 3) {
+  if (d.surface != nullptr && wl_surface_get_version(d.surface) >= 3) {
     wl_surface_set_buffer_scale(d.surface, new_scale);
     wl_display_flush(d.display);
   }

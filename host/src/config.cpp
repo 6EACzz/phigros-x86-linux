@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
@@ -184,8 +185,12 @@ void LoadConfig() {
       c.show_perf = ParseBool(val, c.show_perf);
     } else if (key == "overlay_width_percent") {
       c.overlay_width_percent = ParseInt(val, c.overlay_width_percent, 20, 60);
+    } else if (key == "flip_mode") {
+      const int n = ParseEnum(val, int(c.flip_mode), 0, 2);
+      c.flip_mode = static_cast<FlipMode>(n);
     }
   }
+  SetActiveFlipMode(c.flip_mode);
 }
 
 bool SaveConfig(std::string* why) {
@@ -218,7 +223,8 @@ bool SaveConfig(std::string* why) {
       << "overlay_open = " << (c.overlay_open ? 1 : 0) << "\n"
       << "overlay_row = " << c.overlay_row << "\n"
       << "show_perf = " << (c.show_perf ? 1 : 0) << "\n"
-      << "overlay_width_percent = " << c.overlay_width_percent << "\n";
+      << "overlay_width_percent = " << c.overlay_width_percent << "\n"
+      << "flip_mode = " << int(c.flip_mode) << "\n";
     if (!f.good()) {
       std::remove(tmp.c_str());
       if (why) *why = "write failed (disk full?) for " + tmp;
@@ -249,6 +255,28 @@ const char* RenderDeviceName(RenderDevice device) {
     case RenderDevice::kDriIndex: return "DRI";
     default: return "AUTO";
   }
+}
+
+namespace {
+std::atomic<int> g_active_flip_mode{0};
+}  // namespace
+
+const char* FlipModeName(FlipMode mode) {
+  switch (mode) {
+    case FlipMode::kRotate180: return "180°";
+    case FlipMode::kFlipVertical: return "FLIP-Y";
+    default: return "OFF";
+  }
+}
+
+FlipMode ActiveFlipMode() {
+  const int v = g_active_flip_mode.load(std::memory_order_acquire);
+  if (v < 0 || v > 2) return FlipMode::kNone;
+  return static_cast<FlipMode>(v);
+}
+
+void SetActiveFlipMode(FlipMode mode) {
+  g_active_flip_mode.store(static_cast<int>(mode), std::memory_order_release);
 }
 
 std::string EffectiveLanguage() {

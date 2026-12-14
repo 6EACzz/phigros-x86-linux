@@ -28,6 +28,12 @@ enum class RenderDevice : int {
   kDriIndex = 3,   // force /dev/dri/card<render_dri_index>
 };
 
+enum class FlipMode : int {
+  kNone = 0,          // normal orientation
+  kRotate180 = 1,     // 180-degree rotation (mobile "转板")
+  kFlipVertical = 2,  // pure vertical flip (top <-> bottom)
+};
+
 struct Config {
   int log_level = int(LogLevel::kInfo);
   // "auto" (follow the host locale), or a BCP-47 tag such as "zh-CN"/"en-US".
@@ -42,6 +48,7 @@ struct Config {
   int overlay_row = 0;
   bool show_perf = true;
   int overlay_width_percent = 34;
+  FlipMode flip_mode = FlipMode::kNone;
 };
 
 // The process-wide config.  LoadConfig() must be called before it is used.
@@ -62,6 +69,11 @@ bool SaveConfig(std::string* why);
 
 const char* LogLevelName(int level);
 const char* RenderDeviceName(RenderDevice device);
+const char* FlipModeName(FlipMode mode);
+
+// Thread-safe active flip mode for input/compositor paths.
+FlipMode ActiveFlipMode();
+void SetActiveFlipMode(FlipMode mode);
 
 // The language tag the guest should report, honouring config.language and
 // otherwise falling back to LC_ALL > LC_MESSAGES > LANG.  Never empty.

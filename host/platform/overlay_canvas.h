@@ -58,6 +58,16 @@ class Canvas {
   // Filled rectangle, clipped to the canvas.
   void FillRect(int x, int y, int w, int h, Rgba color);
 
+  // Horizontal linear gradient rectangle, clipped to the canvas.
+  void FillRectHGradient(int x, int y, int w, int h, Rgba left_color, Rgba right_color);
+
+  // Anti-aliased rounded rectangle fill and outline.
+  void FillRoundedRect(int x, int y, int w, int h, int radius, Rgba color);
+  void StrokeRoundedRect(int x, int y, int w, int h, int radius, int thickness, Rgba color);
+
+  // Anti-aliased filled circle.
+  void FillCircle(int cx, int cy, int radius, Rgba color);
+
   // Rectangle outline drawn *inside* the given rect.
   void StrokeRect(int x, int y, int w, int h, int thickness, Rgba color);
 

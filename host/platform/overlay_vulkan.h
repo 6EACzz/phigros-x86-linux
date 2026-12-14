@@ -64,11 +64,13 @@ class OverlayVulkan {
   // caller then runs the game with no overlay at all.
   bool Init(const OverlayVulkanDesc& desc, std::string* why);
 
-  // Uploads `pixels` (premultiplied RGBA8, width*height*4 bytes, no row
-  // padding) if the texture is dirty, then draws and presents.  Returns false
-  // -- without crashing and without blocking -- when the overlay is not
-  // initialised, when width/height disagree with the current canvas size, when
-  // the subsurface is not visible/mapped, or when a frame is still in flight.
+  // Uploads `pixels` (premultiplied RGBA8, no row padding) if the texture is
+  // dirty, then draws and presents.  `width`/`height` may be either the buffer
+  // dimensions (`width()*scale()`, `height()*scale()` -- zero-copy 1:1 native
+  // HiDPI pixels) or the logical canvas dimensions (`width()`, `height()`).
+  // Returns false -- without crashing and without blocking -- when the overlay
+  // is not initialised, when width/height disagree, when the subsurface is not
+  // visible/mapped, or when a frame is still in flight.
   bool Present(const uint8_t* pixels, int width, int height);
 
   // Re-creates the swapchain (and, when the logical size changed, the texture)
