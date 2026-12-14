@@ -48,6 +48,9 @@ struct Config {
   bool show_perf = true;
   int overlay_width_percent = 34;
   FlipMode flip_mode = FlipMode::kNone;
+  bool osu_mode = false;
+  int osu_key1 = 44;  // Linux evdev KEY_Z
+  int osu_key2 = 45;  // Linux evdev KEY_X
 };
 
 // The process-wide config.  LoadConfig() must be called before it is used.
@@ -73,6 +76,14 @@ const char* FlipModeName(FlipMode mode);
 // Thread-safe active flip mode for input/compositor paths.
 FlipMode ActiveFlipMode();
 void SetActiveFlipMode(FlipMode mode);
+
+// Thread-safe active osu!std fun mode and A-Z / 0-9 evdev keybind helpers.
+bool ActiveOsuMode();
+void SetActiveOsuMode(bool enabled);
+bool IsOsuBindableEvdevKey(int keycode);
+char OsuKeyLabelChar(int keycode);
+std::string OsuKeyName(int keycode);
+int ParseOsuKey(const std::string& val, int fallback);
 
 // The language tag the guest should report, honouring config.language and
 // otherwise falling back to LC_ALL > LC_MESSAGES > LANG.  Never empty.

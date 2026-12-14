@@ -620,7 +620,9 @@ void HandleEvdevEvent(EvdevDevice* device, const struct input_event& ev) {
       out.y = device->committed_y;
       out.action = down_edge ? kActionDown : (up_edge ? kActionUp : kActionMove);
       out.pointer_id = device->slot;
-      DeliverToGameOrPanel(out);
+      if (!phx::ActiveOsuMode()) {
+        DeliverToGameOrPanel(out);
+      }
     }
     device->have_pending_time = false;
   }

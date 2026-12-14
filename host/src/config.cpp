@@ -188,9 +188,16 @@ void LoadConfig() {
     } else if (key == "flip_mode") {
       const int n = ParseInt(val, int(c.flip_mode), 0, 180);
       c.flip_mode = n > 0 ? FlipMode::kRotate180 : FlipMode::kNone;
+    } else if (key == "osu_mode") {
+      c.osu_mode = ParseBool(val, c.osu_mode);
+    } else if (key == "osu_key1") {
+      c.osu_key1 = ParseOsuKey(val, c.osu_key1);
+    } else if (key == "osu_key2") {
+      c.osu_key2 = ParseOsuKey(val, c.osu_key2);
     }
   }
   SetActiveFlipMode(c.flip_mode);
+  SetActiveOsuMode(c.osu_mode);
 }
 
 bool SaveConfig(std::string* why) {
@@ -224,7 +231,10 @@ bool SaveConfig(std::string* why) {
       << "overlay_row = " << c.overlay_row << "\n"
       << "show_perf = " << (c.show_perf ? 1 : 0) << "\n"
       << "overlay_width_percent = " << c.overlay_width_percent << "\n"
-      << "flip_mode = " << int(c.flip_mode) << "\n";
+      << "flip_mode = " << int(c.flip_mode) << "\n"
+      << "osu_mode = " << (c.osu_mode ? 1 : 0) << "\n"
+      << "osu_key1 = " << OsuKeyName(c.osu_key1) << "\n"
+      << "osu_key2 = " << OsuKeyName(c.osu_key2) << "\n";
     if (!f.good()) {
       std::remove(tmp.c_str());
       if (why) *why = "write failed (disk full?) for " + tmp;
@@ -259,6 +269,21 @@ const char* RenderDeviceName(RenderDevice device) {
 
 namespace {
 std::atomic<int> g_active_flip_mode{0};
+std::atomic<bool> g_active_osu_mode{false};
+
+struct OsuKeyMapping {
+  int evdev_code;
+  char label;
+};
+
+constexpr OsuKeyMapping kOsuKeyTable[] = {
+    {2, '1'},  {3, '2'},  {4, '3'},  {5, '4'},  {6, '5'},  {7, '6'},
+    {8, '7'},  {9, '8'},  {10, '9'}, {11, '0'}, {16, 'Q'}, {17, 'W'},
+    {18, 'E'}, {19, 'R'}, {20, 'T'}, {21, 'Y'}, {22, 'U'}, {23, 'I'},
+    {24, 'O'}, {25, 'P'}, {30, 'A'}, {31, 'S'}, {32, 'D'}, {33, 'F'},
+    {34, 'G'}, {35, 'H'}, {36, 'J'}, {37, 'K'}, {38, 'L'}, {44, 'Z'},
+    {45, 'X'}, {46, 'C'}, {47, 'V'}, {48, 'B'}, {49, 'N'}, {50, 'M'},
+};
 }  // namespace
 
 const char* FlipModeName(FlipMode mode) {
@@ -272,6 +297,43 @@ FlipMode ActiveFlipMode() {
 
 void SetActiveFlipMode(FlipMode mode) {
   g_active_flip_mode.store(static_cast<int>(mode), std::memory_order_release);
+}
+
+bool ActiveOsuMode() {
+  return g_active_osu_mode.load(std::memory_order_acquire);
+}
+
+void SetActiveOsuMode(bool enabled) {
+  g_active_osu_mode.store(enabled, std::memory_order_release);
+}
+
+bool IsOsuBindableEvdevKey(int keycode) {
+  return OsuKeyLabelChar(keycode) != '?';
+}
+
+char OsuKeyLabelChar(int keycode) {
+  for (const OsuKeyMapping& m : kOsuKeyTable) {
+    if (m.evdev_code == keycode) return m.label;
+  }
+  return '?';
+}
+
+std::string OsuKeyName(int keycode) {
+  const char ch = OsuKeyLabelChar(keycode);
+  return ch != '?' ? std::string(1, ch) : std::string("?");
+}
+
+int ParseOsuKey(const std::string& val, int fallback) {
+  if (val.size() == 1) {
+    char ch = val[0];
+    if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    for (const OsuKeyMapping& m : kOsuKeyTable) {
+      if (m.label == ch) return m.evdev_code;
+    }
+  }
+  const int parsed = ParseInt(val, -1, 0, 255);
+  if (IsOsuBindableEvdevKey(parsed)) return parsed;
+  return IsOsuBindableEvdevKey(fallback) ? fallback : 44;
 }
 
 std::string EffectiveLanguage() {
