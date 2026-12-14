@@ -26,6 +26,40 @@ struct wl_egl_window;
 namespace phx {
 namespace platform {
 
+enum PhxGameAction : uint32_t {
+  kPhxGameActionNone = 0,
+  kPhxGameActionPause = 1,
+  kPhxGameActionRetry = 2,
+  kPhxGameActionBack = 3,
+};
+
+struct PhxGameTelemetry {
+  uint32_t size = 0;
+  int32_t build_index = -1;
+  uint8_t in_level = 0;
+  uint8_t is_playing = 0;
+  uint8_t is_paused = 0;
+  uint8_t in_collections = 0;
+  uint8_t in_chapter_sel = 0;
+  uint8_t has_score_rect = 0;
+  uint8_t reserved0 = 0;
+  uint8_t reserved1 = 0;
+  int32_t perfect = 0;
+  int32_t good = 0;
+  int32_t bad = 0;
+  int32_t miss = 0;
+  int32_t combo = 0;
+  int32_t max_combo = 0;
+  float score = 0.0f;
+  float percent = 0.0f;
+  float score_right_x = 0.0f;
+  float score_bottom_y = 0.0f;
+  float score_height = 0.0f;
+  uint32_t ack_action_seq = 0;
+  char scene_name[128] = {};
+};
+static_assert(sizeof(PhxGameTelemetry) == 192, "PhxGameTelemetry ABI size mismatch");
+
 // Opaque: the Wayland objects live in window_wayland.cpp so no protocol type
 // leaks into any other translation unit.
 struct WindowState;

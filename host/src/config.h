@@ -51,6 +51,10 @@ struct Config {
   bool osu_mode = false;
   int osu_key1 = 44;  // Linux evdev KEY_Z
   int osu_key2 = 45;  // Linux evdev KEY_X
+  bool show_accuracy = false;
+  bool esc_pause_in_game = false;
+  bool tilde_retry_in_game = false;
+  bool esc_back_nav = false;
 };
 
 // The process-wide config.  LoadConfig() must be called before it is used.

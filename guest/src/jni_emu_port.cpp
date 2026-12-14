@@ -45,6 +45,7 @@ extern "C" unsigned long ReaDlsymCount();
 extern "C" void *ReaFrameworkEnv();
 extern "C" int ReaPatchPthreadGOT(void *);
 extern "C" void ReaLogEntryState();
+extern "C" void ReaPollGameState(uint64_t frame);
 extern "C" void ReaConfigureExceptionTrace(void *);
 extern "C" void ReaLogUnityJobs();
 #include <ucontext.h>
@@ -4737,6 +4738,7 @@ if(frame>0 && frame%600==0)Emit("FRAME_RATE fps=%u frames=%llu base_ms=%.2f hitc
         if(frame>0 && frame%3600==0 && hitchTotal>0)Emit("FRAME_HITCH_SUM frames=%llu hitches=%llu max_ms=%.1f base_ms=%.2f",
             (unsigned long long)frame,(unsigned long long)hitchTotal,(double)hitchMaxNs/1e6,frameBaseMs);
         g_frameInProgress=false;
+        ReaPollGameState(frame);
         /*
          * A periodic UNITY_HOST line used to fire every 120 frames - one blocking hilog write per second
          * on the render thread for no information. Only the first frames and the final one still speak.

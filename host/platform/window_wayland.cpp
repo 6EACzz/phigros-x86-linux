@@ -75,6 +75,7 @@ enum class HoldAction : uint8_t {
   kNone = 0,
   kQuit = 1,
   kRestart = 2,
+  kRetryLevel = 3,
 };
 
 // Opaque holder declared in window.h.  Keeping the Wayland objects in a struct
@@ -160,8 +161,23 @@ struct WindowState {
   int osu_prev_y = 0;
   int osu_prev_w = 0;
   int osu_prev_h = 0;
+  int overlay_page = 0;  // 0=main menu, 1=more submenu
+  int overlay_more_row = 0;
+  bool tilde_suppressed_until_release = false;
   bool osu_dirty = false;
   int64_t last_osu_draw_ns = 0;
+  PhxGameTelemetry game_telemetry{};
+  bool has_game_telemetry = false;
+  std::string last_perf_scene;
+  std::string acc_last_text;
+  bool acc_dirty = false;
+  bool fs_hud_cache_valid = false;
+  int fs_hud_cache_w = 0;
+  int fs_hud_cache_h = 0;
+  int acc_prev_x = 0;
+  int acc_prev_y = 0;
+  int acc_prev_w = 0;
+  int acc_prev_h = 0;
 
   // Dedicated host event/overlay thread so the TAB panel stays responsive and
   // can restart the game even when the guest/render thread is completely wedged.
@@ -1095,6 +1111,7 @@ constexpr uint32_t kEvdevKeyEsc = 1;
 constexpr uint32_t kEvdevKeyTab = 15;
 constexpr uint32_t kEvdevKeyEnter = 28;
 constexpr uint32_t kEvdevKeyLeftCtrl = 29;
+constexpr uint32_t kEvdevKeyGrave = 41;
 constexpr uint32_t kEvdevKeySpace = 57;
 constexpr uint32_t kEvdevKeyRightCtrl = 97;
 constexpr uint32_t kEvdevKeyUp = 103;
@@ -1158,6 +1175,7 @@ void KeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
     st->ctrl_left_held = false;
     st->ctrl_right_held = false;
     st->esc_suppressed_until_release = false;
+    st->tilde_suppressed_until_release = false;
     if (st->osu_bind_slot != 0) {
       st->osu_bind_slot = 0;
       st->overlay_dirty = true;
@@ -1564,6 +1582,33 @@ int32_t ApplyPendingBufferScale(WindowState* state) {
 // Deliberately outside the anonymous namespace above: this is the definition of
 // the declaration in window.h, so it needs external linkage.
 namespace {
+
+std::mutex g_game_mu;
+PhxGameTelemetry g_game_telemetry{};
+bool g_game_telemetry_valid = false;
+uint32_t g_pending_action_seq = 0;
+uint32_t g_pending_action_code = kPhxGameActionNone;
+int64_t g_pending_action_ns = 0;
+
+void QueueGameAction(PhxGameAction action) {
+  std::lock_guard<std::mutex> lock(g_game_mu);
+  ++g_pending_action_seq;
+  if (g_pending_action_seq == 0) g_pending_action_seq = 1;
+  g_pending_action_code = static_cast<uint32_t>(action);
+  g_pending_action_ns = MonoNs();
+}
+
+std::string FormatAccuracyText(const PhxGameTelemetry& t) {
+  const int64_t total = static_cast<int64_t>(t.perfect) + static_cast<int64_t>(t.good) +
+                        static_cast<int64_t>(t.bad) + static_cast<int64_t>(t.miss);
+  const double acc =
+      total > 0 ? (100.0 * (static_cast<double>(t.perfect) + 0.5 * static_cast<double>(t.good)) /
+                   static_cast<double>(total))
+                : 100.0;
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.2f%%", acc);
+  return std::string(buf);
+}
 
 std::vector<platform::HostWindow*> SnapshotWindows() {
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -2001,12 +2046,18 @@ int PanelWidthFor(uint32_t window_width, uint32_t window_height) {
 // Menu rows.  `kind` drives what the value pill shows and what a tap does.
 enum class RowKind {
   kFlipMode,
-  kOsuMode,
   kPerfInfo,
   kLogLevel,
   kRenderDevice,
   kLanguage,
+  kMoreMenu,
   kReset,
+  kBackToMain,
+  kOsuMode,
+  kShowAccuracy,
+  kEscPause,
+  kTildeRetry,
+  kEscBack,
 };
 
 struct MenuRow {
@@ -2015,18 +2066,41 @@ struct MenuRow {
   const char* subtitle;
 };
 
-constexpr MenuRow kMenuRows[] = {
+constexpr MenuRow kMainRows[] = {
     {RowKind::kFlipMode, "画面与触控翻转", "Ctrl+Tab 切换 180° 转板 · 即时生效"},
-    {RowKind::kOsuMode, "!?osu!?", "禁用触控 · 鼠标追踪圆点 + 双键位"},
-    {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率与设备"},
+    {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率、页面与设备"},
     {RowKind::kLogLevel, "日志级别", "LOG LEVEL · 运行日志"},
     {RowKind::kRenderDevice, "渲染设备", "RENDERER · 下次启动生效"},
     {RowKind::kLanguage, "游戏语言", "LANGUAGE · 下次启动生效"},
+    {RowKind::kMoreMenu, "更多", "准度显示 · Esc/重玩快捷键 · !?osu!?"},
     {RowKind::kReset, "重启游戏", "Ctrl+Esc 长按 3s · 卡死可强制复位"},
 };
 
-constexpr int kRowCount = static_cast<int>(sizeof(kMenuRows) / sizeof(kMenuRows[0]));
-constexpr int kOsuRowIndex = 1;
+constexpr MenuRow kMoreRows[] = {
+    {RowKind::kBackToMain, "‹ 返回主菜单", "RETURN · 点击或按 ← 返回"},
+    {RowKind::kOsuMode, "!?osu!?", "禁用触控 · 鼠标追踪圆点 + 双键位"},
+    {RowKind::kShowAccuracy, "实时准度显示", "局内分数下方显示准度 (0.01%)"},
+    {RowKind::kEscPause, "游戏中 Esc 暂停", "点按 Esc 暂停 · 长按 1s 后显退出条"},
+    {RowKind::kTildeRetry, "游戏内长按 ~ 重玩", "长按 ~ 0.75s 快捷重开当前谱面"},
+    {RowKind::kEscBack, "Esc 返回上一级", "常规菜单点按 Esc 返回 (非局内/收藏品)"},
+};
+
+constexpr int kMainRowCount = static_cast<int>(sizeof(kMainRows) / sizeof(kMainRows[0]));
+constexpr int kMoreRowCount = static_cast<int>(sizeof(kMoreRows) / sizeof(kMoreRows[0]));
+constexpr int kOsuRowIndex = 1;  // Row 1 inside kMoreRows
+
+const MenuRow* RowsForPage(int page, int* count_out) {
+  if (page == 1) {
+    if (count_out) *count_out = kMoreRowCount;
+    return kMoreRows;
+  }
+  if (count_out) *count_out = kMainRowCount;
+  return kMainRows;
+}
+
+int RowCountForPage(int page) {
+  return page == 1 ? kMoreRowCount : kMainRowCount;
+}
 
 // Colours, matching Phigros's signature palette: deep translucent slate-navy,
 // luminous cyan accent, crisp white text, and warm coral for restart.
@@ -2078,7 +2152,7 @@ struct PanelLayout {
   int footer_y = 0;
 };
 
-PanelLayout LayoutFor(int cv_w, int cv_h, bool show_perf) {
+PanelLayout LayoutFor(int cv_w, int cv_h, bool show_perf, int row_count) {
   PanelLayout l;
   l.width = cv_w;
   l.height = cv_h;
@@ -2103,32 +2177,33 @@ PanelLayout LayoutFor(int cv_w, int cv_h, bool show_perf) {
 
   l.row_gap = std::max(4, static_cast<int>(std::lround(8.0f * s)));
   const int desired_row_h = static_cast<int>(std::lround(58.0f * s));
-  const int perf_want_h = static_cast<int>(std::lround(132.0f * s));
+  const int perf_want_h = static_cast<int>(std::lround(154.0f * s));
   const int perf_gap = std::max(6, static_cast<int>(std::lround(12.0f * s)));
 
+  const int rows_n = std::max(1, row_count);
   const int total_avail = std::max(60, l.footer_y - l.rows_top - perf_gap);
-  if (show_perf && total_avail >= kRowCount * static_cast<int>(std::lround(42.0f * s)) +
-                                        (kRowCount - 1) * l.row_gap + perf_want_h + perf_gap) {
+  if (show_perf && total_avail >= rows_n * static_cast<int>(std::lround(40.0f * s)) +
+                                        (rows_n - 1) * l.row_gap + perf_want_h + perf_gap) {
     l.show_perf_card = true;
     l.perf_h = perf_want_h;
     const int avail_rows = total_avail - l.perf_h - perf_gap;
     l.row_h = std::min(desired_row_h,
-                       std::max(28, (avail_rows - (kRowCount - 1) * l.row_gap) / kRowCount));
-    const int rows_bottom = l.rows_top + kRowCount * l.row_h + (kRowCount - 1) * l.row_gap;
+                       std::max(28, (avail_rows - (rows_n - 1) * l.row_gap) / rows_n));
+    const int rows_bottom = l.rows_top + rows_n * l.row_h + (rows_n - 1) * l.row_gap;
     l.perf_y = rows_bottom + perf_gap;
   } else {
     l.show_perf_card = false;
     l.perf_h = 0;
     l.perf_y = l.footer_y;
     l.row_h = std::min(desired_row_h,
-                       std::max(24, (total_avail - (kRowCount - 1) * l.row_gap) / kRowCount));
+                       std::max(24, (total_avail - (rows_n - 1) * l.row_gap) / rows_n));
   }
   return l;
 }
 
-int RowAt(const PanelLayout& l, int px, int py) {
+int RowAt(const PanelLayout& l, int row_count, int px, int py) {
   if (px < l.pad || px >= l.pad + l.row_w) return -1;
-  for (int i = 0; i < kRowCount; ++i) {
+  for (int i = 0; i < row_count; ++i) {
     const int ry = l.rows_top + i * (l.row_h + l.row_gap);
     if (py >= ry && py < ry + l.row_h) return i;
   }
@@ -2174,8 +2249,8 @@ OsuRowPills ComputeOsuRowPills(const PanelLayout& l, int row_index) {
   return out;
 }
 
-int OsuSubHit(const PanelLayout& l, int row_index, int px, int py) {
-  if (row_index != kOsuRowIndex) return 0;
+int OsuSubHit(const PanelLayout& l, int page, int row_index, int px, int py) {
+  if (page != 1 || row_index != kOsuRowIndex) return 0;
   const OsuRowPills p = ComputeOsuRowPills(l, row_index);
   auto in = [&](const OsuPillRect& r) {
     return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
@@ -2239,9 +2314,12 @@ int OsuSubHit(const PanelLayout& l, int row_index, int px, int py) {
 
 // Activates the row at `index` (caller holds overlay_mu or runs single-threaded).
 bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
-  if (index < 0 || index >= kRowCount) return false;
+  const int page = state ? state->overlay_page : 0;
+  int row_count = 0;
+  const MenuRow* rows = RowsForPage(page, &row_count);
+  if (index < 0 || index >= row_count) return false;
   phx::Config& cfg = phx::GetConfig();
-  const MenuRow& row = kMenuRows[index];
+  const MenuRow& row = rows[index];
 
   switch (row.kind) {
     case RowKind::kFlipMode: {
@@ -2250,6 +2328,28 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
       phx::SetActiveFlipMode(cfg.flip_mode);
       break;
     }
+
+    case RowKind::kMoreMenu:
+      if (state) {
+        state->overlay_page = 1;
+        state->overlay_hover_row = -1;
+        state->overlay_press_row = -1;
+        state->overlay_hover_osu_sub = 0;
+        state->overlay_press_osu_sub = 0;
+        state->osu_bind_slot = 0;
+      }
+      return false;
+
+    case RowKind::kBackToMain:
+      if (state) {
+        state->overlay_page = 0;
+        state->overlay_hover_row = -1;
+        state->overlay_press_row = -1;
+        state->overlay_hover_osu_sub = 0;
+        state->overlay_press_osu_sub = 0;
+        state->osu_bind_slot = 0;
+      }
+      return false;
 
     case RowKind::kOsuMode: {
       if (state) state->osu_bind_slot = 0;
@@ -2260,6 +2360,23 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
       }
       break;
     }
+
+    case RowKind::kShowAccuracy:
+      cfg.show_accuracy = !cfg.show_accuracy;
+      if (state) state->acc_dirty = true;
+      break;
+
+    case RowKind::kEscPause:
+      cfg.esc_pause_in_game = !cfg.esc_pause_in_game;
+      break;
+
+    case RowKind::kTildeRetry:
+      cfg.tilde_retry_in_game = !cfg.tilde_retry_in_game;
+      break;
+
+    case RowKind::kEscBack:
+      cfg.esc_back_nav = !cfg.esc_back_nav;
+      break;
 
     case RowKind::kPerfInfo:
       cfg.show_perf = !cfg.show_perf;
@@ -2367,8 +2484,10 @@ void HandleOverlayHover(WindowState* state, float norm_x, float norm_y) {
     }
     const int scale = state->scale > 0 ? state->scale : 1;
     const int panel_log_w = PanelWidthFor(state->width, state->height);
+    const int page = state->overlay_page;
+    const int row_count = RowCountForPage(page);
     const PanelLayout l = LayoutFor(panel_log_w * scale, static_cast<int>(state->height) * scale,
-                                    phx::GetConfig().show_perf);
+                                    phx::GetConfig().show_perf, row_count);
     const int px = static_cast<int>(norm_x * static_cast<float>(state->width * scale));
     const int py = static_cast<int>(norm_y * static_cast<float>(state->height * scale));
     int new_hover = -1;
@@ -2377,8 +2496,8 @@ void HandleOverlayHover(WindowState* state, float norm_x, float norm_y) {
     if (px >= 0 && px < l.body_w) {
       new_hover_close = CloseButtonHit(l, px, py);
       if (!new_hover_close) {
-        new_hover = RowAt(l, px, py);
-        new_hover_osu_sub = OsuSubHit(l, new_hover, px, py);
+        new_hover = RowAt(l, row_count, px, py);
+        new_hover_osu_sub = OsuSubHit(l, page, new_hover, px, py);
       }
     }
     if (new_hover != state->overlay_hover_row || new_hover_close != state->overlay_hover_close ||
@@ -2670,9 +2789,12 @@ void DrawMenuOnOverlay(WindowState* state) {
   phx::Config cfg;
   uint32_t win_w = 0, win_h = 0;
   int hover_row = -1, press_row = -1, scale = 1;
+  int page = 0, more_row = 0;
   bool hover_close = false, press_close = false;
   int osu_bind_slot = 0, hover_osu_sub = 0, press_osu_sub = 0;
   int64_t period_ema = 0, worst_ns = 0;
+  bool has_telemetry = false;
+  PhxGameTelemetry telemetry{};
   {
     std::lock_guard<std::mutex> lock(state->overlay_mu);
     cfg = phx::GetConfig();
@@ -2680,6 +2802,8 @@ void DrawMenuOnOverlay(WindowState* state) {
     win_h = state->height;
     hover_row = state->overlay_hover_row;
     press_row = state->overlay_press_row;
+    page = state->overlay_page;
+    more_row = state->overlay_more_row;
     hover_close = state->overlay_hover_close;
     press_close = state->overlay_press_close;
     osu_bind_slot = state->osu_bind_slot;
@@ -2688,8 +2812,12 @@ void DrawMenuOnOverlay(WindowState* state) {
     scale = state->scale > 0 ? state->scale : 1;
     period_ema = state->swap_period_ema_ns;
     worst_ns = state->swap_worst_ns;
+    has_telemetry = state->has_game_telemetry;
+    telemetry = state->game_telemetry;
   }
 
+  int row_count = 0;
+  const MenuRow* menu_rows = RowsForPage(page, &row_count);
   const int64_t now_ns = MonoNs();
   const bool first_frame = state->first_frame_atomic.load(std::memory_order_acquire);
   const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
@@ -2698,7 +2826,7 @@ void DrawMenuOnOverlay(WindowState* state) {
   const uint32_t eff_w = win_w ? win_w : static_cast<uint32_t>(w / std::max(1, scale));
   const uint32_t eff_h = win_h ? win_h : static_cast<uint32_t>(h / std::max(1, scale));
   const int panel_w = std::min(w, PanelWidthFor(eff_w, eff_h) * std::max(1, scale));
-  const PanelLayout lay = LayoutFor(panel_w, h, cfg.show_perf);
+  const PanelLayout lay = LayoutFor(panel_w, h, cfg.show_perf, row_count);
   const float s = lay.s;
   const int pad = lay.pad;
   const int body_w = lay.body_w;
@@ -2746,7 +2874,8 @@ void DrawMenuOnOverlay(WindowState* state) {
 
   // Subtitle below brand.
   const int sub_y = pad + cv.LineHeight(f_brand) + static_cast<int>(std::lround(2.0f * s));
-  cv.DrawText(pad, sub_y + cv.Ascent(f_sub), "LINUX 启动器控制面板", kTextDim, f_sub);
+  cv.DrawText(pad, sub_y + cv.Ascent(f_sub),
+              page == 1 ? "LINUX 控制面板 · 更多功能" : "LINUX 启动器控制面板", kTextDim, f_sub);
 
   // Close [×] button in header top-right.
   const int close_rad = std::max(4, static_cast<int>(std::lround(7.0f * s)));
@@ -2773,10 +2902,11 @@ void DrawMenuOnOverlay(WindowState* state) {
   const int f_label = std::max(12, static_cast<int>(std::lround(18.0f * s)));
   const int f_row_sub = std::max(9, static_cast<int>(std::lround(12.5f * s)));
   const int f_pill = std::max(11, static_cast<int>(std::lround(15.0f * s)));
-  const int selected_row = ((cfg.overlay_row % kRowCount) + kRowCount) % kRowCount;
+  const int selected_raw = (page == 1) ? more_row : cfg.overlay_row;
+  const int selected_row = ((selected_raw % row_count) + row_count) % row_count;
 
-  for (int i = 0; i < kRowCount; ++i) {
-    const MenuRow& row = kMenuRows[i];
+  for (int i = 0; i < row_count; ++i) {
+    const MenuRow& row = menu_rows[i];
     const int ry = lay.rows_top + i * (row_h + lay.row_gap);
     const bool selected = (selected_row == i);
     const bool hovered = (hover_row == i);
@@ -2851,20 +2981,31 @@ void DrawMenuOnOverlay(WindowState* state) {
     }
 
     // Right-aligned control (toggle switch, osu dual-slot pills, or value pill).
-    if (row.kind == RowKind::kPerfInfo) {
+    auto is_toggle_row = [&](RowKind kind, bool* val) {
+      switch (kind) {
+        case RowKind::kPerfInfo: *val = cfg.show_perf; return true;
+        case RowKind::kShowAccuracy: *val = cfg.show_accuracy; return true;
+        case RowKind::kEscPause: *val = cfg.esc_pause_in_game; return true;
+        case RowKind::kTildeRetry: *val = cfg.tilde_retry_in_game; return true;
+        case RowKind::kEscBack: *val = cfg.esc_back_nav; return true;
+        default: return false;
+      }
+    };
+    bool toggle_val = false;
+    if (is_toggle_row(row.kind, &toggle_val)) {
       const int sw_w = std::max(34, static_cast<int>(std::lround(48.0f * s)));
       const int sw_h = std::max(18, static_cast<int>(std::lround(26.0f * s)));
       const int sw_x = pad + lay.row_w - right_pad - sw_w;
       const int sw_y = ry + (row_h - sw_h) / 2;
-      const Rgba track = cfg.show_perf ? kRgba(34, 152, 180, 255) : kRgba(44, 54, 70, 255);
+      const Rgba track = toggle_val ? kRgba(34, 152, 180, 255) : kRgba(44, 54, 70, 255);
       cv.FillRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2, track);
       cv.StrokeRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2,
                            std::max(1, static_cast<int>(std::lround(1.0f * s))),
-                           cfg.show_perf ? kPanelEdge : kCardBorderIdle);
+                           toggle_val ? kPanelEdge : kCardBorderIdle);
       const int knob_r = std::max(6, (sw_h - static_cast<int>(std::lround(6.0f * s))) / 2);
-      const int knob_cx = cfg.show_perf ? (sw_x + sw_w - sw_h / 2) : (sw_x + sw_h / 2);
+      const int knob_cx = toggle_val ? (sw_x + sw_w - sw_h / 2) : (sw_x + sw_h / 2);
       cv.FillCircle(knob_cx, sw_y + sw_h / 2, knob_r,
-                    cfg.show_perf ? kTextPrimary : kRgba(175, 188, 204, 255));
+                    toggle_val ? kTextPrimary : kRgba(175, 188, 204, 255));
     } else if (row.kind == RowKind::kOsuMode) {
       const OsuRowPills pills = ComputeOsuRowPills(lay, i);
       const int pill_rad = std::max(5, static_cast<int>(std::lround(7.0f * s)));
@@ -2930,6 +3071,16 @@ void DrawMenuOnOverlay(WindowState* state) {
           pill_text = cfg.language == "auto" ? ("auto (" + phx::EffectiveLanguage() + ")")
                                              : phx::EffectiveLanguage();
           break;
+        case RowKind::kMoreMenu:
+          pill_text = "打开 ›";
+          pill_bg = kRgba(26, 46, 68, 240);
+          pill_border = kPanelEdgeSoft;
+          break;
+        case RowKind::kBackToMain:
+          pill_text = "返回";
+          pill_fg = kTextPrimary;
+          pill_border = kPanelEdgeSoft;
+          break;
         case RowKind::kReset:
           pill_text = "立即重启 ▶";
           pill_bg = kRgba(136, 46, 52, 245);
@@ -2938,6 +3089,10 @@ void DrawMenuOnOverlay(WindowState* state) {
           break;
         case RowKind::kPerfInfo:
         case RowKind::kOsuMode:
+        case RowKind::kShowAccuracy:
+        case RowKind::kEscPause:
+        case RowKind::kTildeRetry:
+        case RowKind::kEscBack:
           break;
       }
 
@@ -2968,7 +3123,7 @@ void DrawMenuOnOverlay(WindowState* state) {
     const int f_perf = std::max(10, static_cast<int>(std::lround(14.5f * s)));
     const int lh = cv.LineHeight(f_perf);
     const int p_pad_x = static_cast<int>(std::lround(14.0f * s));
-    const int p_pad_y = static_cast<int>(std::lround(12.0f * s));
+    const int p_pad_y = static_cast<int>(std::lround(10.0f * s));
     int my = py + p_pad_y;
 
     const int32_t hz = state->window ? state->window->DisplayedRefreshHz() : 0;
@@ -2978,7 +3133,7 @@ void DrawMenuOnOverlay(WindowState* state) {
     const int32_t worst =
         worst_ns > 0 ? static_cast<int32_t>(worst_ns / 1000000LL) : 0;
 
-    char buf1[128], buf2[128];
+    char buf1[160], buf2[160];
     if (stalled) {
       std::snprintf(buf1, sizeof buf1, "帧率  已阻塞 (%.1fs)",
                     static_cast<double>(now_ns - last_swap) / 1e9);
@@ -2996,7 +3151,7 @@ void DrawMenuOnOverlay(WindowState* state) {
     }
     const int hz_w = cv.MeasureText(buf2, f_perf);
     cv.DrawText(pad + lay.row_w - p_pad_x - hz_w, my + cv.Ascent(f_perf), buf2, kTextDim, f_perf);
-    my += lh + static_cast<int>(std::lround(6.0f * s));
+    my += lh + static_cast<int>(std::lround(4.0f * s));
 
     std::snprintf(buf1, sizeof buf1, "窗口  %ux%u @%dx", win_w, win_h, scale);
     cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, kTextPrimary, f_perf);
@@ -3004,13 +3159,13 @@ void DrawMenuOnOverlay(WindowState* state) {
     const int flip_w = cv.MeasureText(buf2, f_perf);
     cv.DrawText(pad + lay.row_w - p_pad_x - flip_w, my + cv.Ascent(f_perf), buf2,
                 cfg.flip_mode == phx::FlipMode::kNone ? kTextDim : kTextAccent, f_perf);
-    my += lh + static_cast<int>(std::lround(6.0f * s));
+    my += lh + static_cast<int>(std::lround(4.0f * s));
 
     const int max_line_w = std::max(40, lay.row_w - 2 * p_pad_x);
     std::snprintf(buf1, sizeof buf1, "GPU  %s", state->overlay_vk->device_name().c_str());
     DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1,
                      state->overlay_vk->is_software() ? kWarn : kTextDim, f_perf);
-    my += lh + static_cast<int>(std::lround(6.0f * s));
+    my += lh + static_cast<int>(std::lround(5.0f * s));
 
     const std::string& model = state->cached_device_model.empty()
                                    ? phx::EffectiveDeviceModel()
@@ -3018,6 +3173,14 @@ void DrawMenuOnOverlay(WindowState* state) {
     std::snprintf(buf1, sizeof buf1, "机型  %s", model.c_str());
     DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1, kTextDim,
                      f_perf);
+    my += lh + static_cast<int>(std::lround(5.0f * s));
+
+    const char* scene_str = (has_telemetry && telemetry.scene_name[0] != '\0')
+                                ? telemetry.scene_name
+                                : (has_telemetry ? "启动中..." : "等待引擎...");
+    std::snprintf(buf1, sizeof buf1, "页面  %s", scene_str);
+    DrawTextEllipsis(cv, pad + p_pad_x, my + cv.Ascent(f_perf), max_line_w, buf1,
+                     (has_telemetry && telemetry.in_level) ? kOk : kTextAccent, f_perf);
   }
 
   // ---- Footer ----
@@ -3028,9 +3191,12 @@ void DrawMenuOnOverlay(WindowState* state) {
                    "Ctrl+Tab 转板   长按Esc 3s 退出   Ctrl+Esc 3s 重启", kTextDim, f_foot);
 }
 
-constexpr int64_t kHoldDurationNs = 3000000000LL;  // 3.0 seconds
-constexpr int64_t kOverlayFrameNs = 16666667LL;  // 60 FPS overlay refresh
-constexpr int64_t kQuitGraceNs = 450000000LL;    // 450 ms hard-exit fallback after quit
+constexpr int64_t kHoldDurationNs = 3000000000LL;       // 3.0 seconds
+constexpr int64_t kHoldShowDelayNs = 1000000000LL;      // 1.0s delay before showing quit/restart HUD
+constexpr int64_t kRetryHoldDurationNs = 750000000LL;   // 0.75s hold for ~ retry in Level
+constexpr int64_t kRetryShowDelayNs = 120000000LL;      // 120ms delay before showing retry bar
+constexpr int64_t kOverlayFrameNs = 16666667LL;         // 60 FPS overlay refresh
+constexpr int64_t kQuitGraceNs = 450000000LL;           // 450 ms hard-exit fallback after quit
 
 struct HoldHudLayout {
   float s = 1.0f;
@@ -3137,23 +3303,34 @@ void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed
 
   // Main rectangular prompt box.
   cv.FillRect(x0, y0, card_w, box_h, kRgba(12, 16, 24, 244));
+  const bool is_restart = (action == HoldAction::kRestart);
+  const bool is_retry = (action == HoldAction::kRetryLevel);
   const int bt = std::max(1, static_cast<int>(std::lround(1.5f * s)));
-  const Rgba border_c = kRgba(210, 68, 76, 225);
+  const Rgba border_c = is_retry ? kRgba(56, 214, 240, 225) : kRgba(210, 68, 76, 225);
   cv.FillRect(x0, y0, card_w, bt, border_c);
   cv.FillRect(x0, y0 + box_h - bt, card_w, bt, border_c);
   cv.FillRect(x0, y0, bt, box_h, border_c);
   cv.FillRect(x0 + card_w - bt, y0, bt, box_h, border_c);
   const int accent_w = std::max(3, static_cast<int>(std::lround(4.0f * s)));
-  cv.FillRect(x0, y0, accent_w, box_h, kRgba(244, 63, 78, 255));
+  cv.FillRect(x0, y0, accent_w, box_h,
+              is_retry ? kRgba(56, 214, 240, 255) : kRgba(244, 63, 78, 255));
 
-  const bool is_restart = (action == HoldAction::kRestart);
-  const char* title = is_restart ? "正在重启游戏" : "正在退出游戏";
-  const char* subtitle = is_restart
-      ? "继续按住 Ctrl+Esc 3 秒立即重启 · 松开取消"
-      : "继续按住 Esc 3 秒退出 · 松开取消";
-  const double lin = std::clamp(
-      static_cast<double>(elapsed_ns) / static_cast<double>(kHoldDurationNs), 0.0, 1.0);
-  const double rem_s = std::max(0.0, 3.0 * (1.0 - lin));
+  const char* title = is_retry ? "正在重玩当前谱面"
+                               : (is_restart ? "正在重启游戏" : "正在退出游戏");
+  const char* subtitle = is_retry
+      ? "继续按住 ~ 立即重玩 · 松开取消"
+      : (is_restart ? "继续按住 Ctrl+Esc 3 秒立即重启 · 松开取消"
+                    : "继续按住 Esc 3 秒退出 · 松开取消");
+  const int64_t total_hold = is_retry ? kRetryHoldDurationNs : kHoldDurationNs;
+  const int64_t show_delay = is_retry ? kRetryShowDelayNs : kHoldShowDelayNs;
+  const double total_lin = std::clamp(
+      static_cast<double>(elapsed_ns) / static_cast<double>(total_hold), 0.0, 1.0);
+  const double bar_lin = std::clamp(
+      static_cast<double>(std::max<int64_t>(0, elapsed_ns - show_delay)) /
+          static_cast<double>(std::max<int64_t>(1, total_hold - show_delay)),
+      0.0, 1.0);
+  const double rem_s = std::max(
+      0.0, (static_cast<double>(total_hold) / 1e9) * (1.0 - total_lin));
   char timer_buf[32];
   std::snprintf(timer_buf, sizeof timer_buf, "%.1fs", rem_s);
 
@@ -3164,29 +3341,94 @@ void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed
   const int time_y =
       y0 + pad_y + (lh_title - cv.LineHeight(f_time)) / 2 + cv.Ascent(f_time);
   cv.DrawText(x0 + card_w - pad_x - time_w, time_y, timer_buf,
-              kRgba(255, 110, 118, 255), f_time);
+              is_retry ? kTextAccent : kRgba(255, 110, 118, 255), f_time);
 
   const int sub_y = y0 + pad_y + lh_title + line_gap + cv.Ascent(f_sub);
   DrawTextEllipsis(cv, x0 + pad_x, sub_y, std::max(40, card_w - 2 * pad_x),
                    subtitle, kTextDim, f_sub);
 
-  // Rectangular red non-linear progress bar directly below the prompt box.
-  cv.FillRect(x0, bar_y, card_w, bar_h, kRgba(26, 16, 20, 240));
-  const Rgba track_bd = kRgba(110, 38, 44, 220);
+  // Rectangular non-linear progress bar directly below the prompt box.
+  cv.FillRect(x0, bar_y, card_w, bar_h,
+              is_retry ? kRgba(16, 24, 34, 240) : kRgba(26, 16, 20, 240));
+  const Rgba track_bd = is_retry ? kRgba(40, 108, 130, 220) : kRgba(110, 38, 44, 220);
   cv.FillRect(x0, bar_y, card_w, 1, track_bd);
   cv.FillRect(x0, bar_y + bar_h - 1, card_w, 1, track_bd);
   cv.FillRect(x0, bar_y, 1, bar_h, track_bd);
   cv.FillRect(x0 + card_w - 1, bar_y, 1, bar_h, track_bd);
 
   // Smooth ease-out curve (fast visible start, gradual deceleration toward 100%).
-  const double eased = 1.0 - std::pow(1.0 - lin, 2.4);
+  const double eased = 1.0 - std::pow(1.0 - bar_lin, 2.4);
   const int fill_w = std::clamp(static_cast<int>(std::lround(eased * card_w)), 0, card_w);
   if (fill_w > 0) {
-    cv.FillRectHGradient(x0, bar_y, fill_w, bar_h,
-                         kRgba(208, 30, 44, 255), kRgba(255, 84, 92, 255));
+    cv.FillRectHGradient(
+        x0, bar_y, fill_w, bar_h,
+        is_retry ? kRgba(30, 165, 200, 255) : kRgba(208, 30, 44, 255),
+        is_retry ? kRgba(86, 224, 246, 255) : kRgba(255, 84, 92, 255));
     const int tip_w = std::min(fill_w, std::max(2, static_cast<int>(std::lround(3.0f * s))));
-    cv.FillRect(x0 + fill_w - tip_w, bar_y, tip_w, bar_h, kRgba(255, 180, 180, 255));
+    cv.FillRect(x0 + fill_w - tip_w, bar_y, tip_w, bar_h,
+                is_retry ? kRgba(210, 248, 255, 255) : kRgba(255, 180, 180, 255));
   }
+}
+
+struct AccuracyHudLayout {
+  int font_px = 18;
+  int text_x = 0;
+  int baseline_y = 0;
+  int bound_x = 0;
+  int bound_y = 0;
+  int bound_w = 0;
+  int bound_h = 0;
+};
+
+AccuracyHudLayout ComputeAccuracyHudLayout(const platform::Canvas& cv,
+                                           const PhxGameTelemetry& t,
+                                           const char* acc_text) {
+  AccuracyHudLayout l;
+  const int w = cv.width();
+  const int h = cv.height();
+  if (w <= 0 || h <= 0 || !acc_text || !acc_text[0]) return l;
+
+  const float s = std::clamp(static_cast<float>(h) / 720.0f, 0.55f, 4.0f);
+  int right_x = 0;
+  int top_y = 0;
+  if (t.has_score_rect && t.score_height > 0.005f) {
+    const int score_h_px = static_cast<int>(std::lround(t.score_height * static_cast<float>(h)));
+    // Slightly smaller than the score numeral height.
+    l.font_px = std::clamp(static_cast<int>(std::lround(score_h_px * 0.66f)), 11, 64);
+    right_x = std::clamp(static_cast<int>(std::lround(t.score_right_x * static_cast<float>(w))),
+                         40, w - 4);
+    const int gap = std::max(2, static_cast<int>(std::lround(3.0f * s)));
+    top_y = std::clamp(static_cast<int>(std::lround(t.score_bottom_y * static_cast<float>(h))) + gap,
+                       4, std::max(4, h - l.font_px - 4));
+  } else {
+    l.font_px = std::clamp(static_cast<int>(std::lround(21.0f * s)), 11, 64);
+    right_x = w - std::max(14, static_cast<int>(std::lround(26.0f * s)));
+    top_y = std::max(34, static_cast<int>(std::lround(66.0f * s)));
+  }
+
+  const int tw = std::max(1, cv.MeasureText(acc_text, l.font_px));
+  const int lh = std::max(l.font_px, cv.LineHeight(l.font_px));
+  l.text_x = std::clamp(right_x - tw, 2, std::max(2, w - tw - 2));
+  l.baseline_y = top_y + cv.Ascent(l.font_px);
+
+  const int pad = std::max(3, static_cast<int>(std::lround(4.0f * s)));
+  const int bx0 = std::max(0, l.text_x - pad);
+  const int by0 = std::max(0, top_y - pad);
+  const int bx1 = std::min(w, l.text_x + tw + pad + 2);
+  const int by1 = std::min(h, top_y + lh + pad + 2);
+  l.bound_x = bx0;
+  l.bound_y = by0;
+  l.bound_w = std::max(0, bx1 - bx0);
+  l.bound_h = std::max(0, by1 - by0);
+  return l;
+}
+
+void DrawAccuracyHudOnOverlay(platform::Canvas& cv, const AccuracyHudLayout& l,
+                              const char* acc_text) {
+  if (!acc_text || !acc_text[0] || l.bound_w <= 0) return;
+  const int sh = std::max(1, static_cast<int>(std::lround(static_cast<float>(l.font_px) / 14.0f)));
+  cv.DrawText(l.text_x + sh, l.baseline_y + sh, acc_text, kRgba(6, 10, 16, 195), l.font_px);
+  cv.DrawText(l.text_x, l.baseline_y, acc_text, kRgba(238, 245, 255, 240), l.font_px);
 }
 
 struct OsuCursorLayout {
@@ -3273,6 +3515,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   bool dirty = false;
   bool retry = false;
   bool show_perf = false;
+  bool show_accuracy = false;
   bool closed = false;
   bool osu_mode = false;
   bool osu_inside = false;
@@ -3281,6 +3524,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   bool osu_k2 = false;
   float osu_cx = 0.5f;
   float osu_cy = 0.5f;
+  bool has_telemetry = false;
+  PhxGameTelemetry telemetry{};
+  bool acc_dirty = false;
+  std::string last_perf_scene;
   HoldAction hold_action = HoldAction::kNone;
   HoldAction completed = HoldAction::kNone;
   int64_t hold_elapsed_ns = 0;
@@ -3298,6 +3545,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     retry = state->overlay_retry_present;
     const phx::Config& cfg = phx::GetConfig();
     show_perf = cfg.show_perf;
+    show_accuracy = cfg.show_accuracy;
     osu_mode = cfg.osu_mode;
     osu_inside = state->osu_cursor_inside;
     osu_dirty = state->osu_dirty;
@@ -3305,6 +3553,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     osu_k2 = state->osu_slot_down[1];
     osu_cx = state->osu_cursor_x;
     osu_cy = state->osu_cursor_y;
+    has_telemetry = state->has_game_telemetry;
+    telemetry = state->game_telemetry;
+    acc_dirty = state->acc_dirty;
+    last_perf_scene = state->last_perf_scene;
     scale = state->scale > 0 ? state->scale : 1;
     last_perf_ns = state->overlay_last_perf_ns;
     last_hud_ns = state->last_hud_draw_ns;
@@ -3314,12 +3566,16 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     closed = state->closed;
     if (hold_action != HoldAction::kNone) {
       hold_elapsed_ns = std::max<int64_t>(0, now - state->hold_start_ns);
-      if (hold_elapsed_ns >= kHoldDurationNs) {
+      const int64_t threshold_ns =
+          (hold_action == HoldAction::kRetryLevel) ? kRetryHoldDurationNs : kHoldDurationNs;
+      if (hold_elapsed_ns >= threshold_ns) {
         completed = hold_action;
         state->hold_action = HoldAction::kNone;
         state->hold_start_ns = 0;
         state->last_esc_cancel_action = HoldAction::kNone;
-        if (completed == HoldAction::kQuit) {
+        if (completed == HoldAction::kRetryLevel) {
+          state->tilde_suppressed_until_release = true;
+        } else if (completed == HoldAction::kQuit) {
           state->closed = true;
           if (state->quit_deadline_ns == 0) {
             state->quit_deadline_ns = now + kQuitGraceNs;
@@ -3333,11 +3589,17 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       }
     }
     const bool exiting_quit = closed && quit_deadline_ns != 0;
+    const bool hold_visible =
+        (hold_action != HoldAction::kNone &&
+         hold_elapsed_ns >=
+             ((hold_action == HoldAction::kRetryLevel) ? kRetryShowDelayNs : kHoldShowDelayNs)) ||
+        exiting_quit;
     const bool want_osu_fs = osu_mode && osu_inside && !open;
+    const bool want_acc_fs = show_accuracy && has_telemetry && telemetry.in_level && !open;
     if (resize_pending) {
       want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
       want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
-    } else if (hold_action != HoldAction::kNone || exiting_quit || want_osu_fs) {
+    } else if (hold_visible || want_osu_fs || want_acc_fs) {
       want_w = state->width;
       want_h = state->height;
     } else {
@@ -3358,13 +3620,26 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
     ResetGame();
   }
+  if (completed == HoldAction::kRetryLevel) {
+    QueueGameAction(kPhxGameActionRetry);
+  }
 
   const bool holding = (hold_action != HoldAction::kNone);
-  const bool show_hold_hud = holding || exiting_quit;
+  const int64_t hold_show_delay =
+      (hold_action == HoldAction::kRetryLevel) ? kRetryShowDelayNs : kHoldShowDelayNs;
+  const int64_t hold_total_dur =
+      (hold_action == HoldAction::kRetryLevel) ? kRetryHoldDurationNs : kHoldDurationNs;
+  const bool show_hold_hud = (holding && hold_elapsed_ns >= hold_show_delay) || exiting_quit;
   const bool show_osu_cursor = osu_mode && osu_inside && !open && !resize_pending;
+  const bool show_acc_hud =
+      show_accuracy && has_telemetry && telemetry.in_level && !open && !resize_pending;
   int64_t next_target_ns = 0;
 
-  if (show_hold_hud) {
+  if (holding && !show_hold_hud) {
+    *want_periodic_tick = true;
+    const int64_t wake_at = now + std::max<int64_t>(1000000LL, hold_show_delay - hold_elapsed_ns);
+    next_target_ns = (next_target_ns == 0) ? wake_at : std::min(next_target_ns, wake_at);
+  } else if (show_hold_hud) {
     *want_periodic_tick = true;
     if (exiting_quit) {
       next_target_ns = std::min<int64_t>(quit_deadline_ns, now + 50000000LL);
@@ -3373,7 +3648,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       const int64_t wait_until =
           holding ? std::min<int64_t>(now + 100000000LL,
                                       now + std::max<int64_t>(5000000LL,
-                                                              kHoldDurationNs - hold_elapsed_ns))
+                                                              hold_total_dur - hold_elapsed_ns))
                   : quit_deadline_ns;
       *next_tick_ms = std::max<int64_t>(1, (wait_until - now + 999999LL) / 1000000LL);
     }
@@ -3381,7 +3656,8 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
 
   if (!state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
 
-  const bool should_be_visible = open || resize_pending || show_hold_hud || show_osu_cursor;
+  const bool should_be_visible =
+      open || resize_pending || show_hold_hud || show_osu_cursor || show_acc_hud;
   if (!should_be_visible) {
     if (state->overlay_vk->visible()) {
       state->overlay_vk->SetVisible(false);
@@ -3393,6 +3669,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     state->last_hud_draw_ns = 0;
     state->osu_cursor_cache_valid = false;
     state->last_osu_draw_ns = 0;
+    state->fs_hud_cache_valid = false;
+    state->hud_prev_w = state->hud_prev_h = 0;
+    state->osu_prev_w = state->osu_prev_h = 0;
+    state->acc_prev_w = state->acc_prev_h = 0;
     return;
   }
 
@@ -3414,6 +3694,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       state->osu_cursor_cache_valid = false;
       state->last_osu_draw_ns = 0;
       last_osu_ns = 0;
+      state->fs_hud_cache_valid = false;
+      state->hud_prev_w = state->hud_prev_h = 0;
+      state->osu_prev_w = state->osu_prev_h = 0;
+      state->acc_prev_w = state->acc_prev_h = 0;
     }
   }
   if (!state->overlay_vk->visible()) {
@@ -3426,6 +3710,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     state->osu_cursor_cache_valid = false;
     state->last_osu_draw_ns = 0;
     last_osu_ns = 0;
+    state->fs_hud_cache_valid = false;
+    state->hud_prev_w = state->hud_prev_h = 0;
+    state->osu_prev_w = state->osu_prev_h = 0;
+    state->acc_prev_w = state->acc_prev_h = 0;
   }
 
   constexpr int64_t kPerfPeriodNs = kOverlayFrameNs;  // 60 Hz overlay refresh when active
@@ -3439,6 +3727,9 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       dirty = true;
     }
     if (show_perf) {
+      if (has_telemetry && last_perf_scene != telemetry.scene_name) {
+        dirty = true;
+      }
       *want_periodic_tick = true;
       const int64_t elapsed = now - last_perf_ns;
       if (last_perf_ns == 0 || elapsed >= kPerfPeriodNs - 1000000LL) {
@@ -3461,7 +3752,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   }
 
   bool hud_tick = false;
-  if (holding) {
+  if (show_hold_hud) {
     const int64_t elapsed = now - last_hud_ns;
     if (last_hud_ns == 0 || elapsed >= kOverlayFrameNs - 1000000LL) {
       hud_tick = true;
@@ -3477,7 +3768,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   }
 
   bool osu_tick = false;
-  if (show_osu_cursor && !show_hold_hud) {
+  if (show_osu_cursor) {
     if (dirty || !state->osu_cursor_cache_valid) {
       osu_tick = true;
     } else if (osu_dirty) {
@@ -3492,93 +3783,129 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
   }
 
-  const bool should_draw = dirty || perf_tick || hud_tick || osu_tick;
+  const bool fs_hud_mode =
+      !open && !resize_pending && (show_hold_hud || show_osu_cursor || show_acc_hud);
+  const std::string acc_text = show_acc_hud ? FormatAccuracyText(telemetry) : std::string();
+  const bool acc_changed =
+      show_acc_hud && (acc_dirty || !state->fs_hud_cache_valid || state->acc_last_text != acc_text ||
+                       state->acc_prev_w == 0);
+  const bool vis_mismatch =
+      fs_hud_mode &&
+      ((show_hold_hud != (state->hud_prev_w > 0)) ||
+       (show_osu_cursor != (state->osu_prev_w > 0)) ||
+       (show_acc_hud != (state->acc_prev_w > 0)));
+
+  const bool should_draw = dirty || perf_tick || hud_tick || osu_tick || acc_changed || vis_mismatch;
   if (should_draw) {
-    const bool hud_only = show_hold_hud && !open && !resize_pending && !show_osu_cursor;
-    const bool osu_only = show_osu_cursor && !show_hold_hud && !open && !resize_pending;
-    if (hud_only) {
+    if (fs_hud_mode) {
       platform::Canvas& cv = *state->overlay_canvas;
-      const HoldHudLayout lay = ComputeHoldHudLayout(cv);
+      const HoldHudLayout hlay = show_hold_hud ? ComputeHoldHudLayout(cv) : HoldHudLayout{};
       const HoldAction hud_act = holding ? hold_action : HoldAction::kQuit;
       const int64_t hud_el = holding ? hold_elapsed_ns : kHoldDurationNs;
+      const OsuCursorLayout clay =
+          show_osu_cursor ? ComputeOsuCursorLayout(cv, osu_cx, osu_cy, osu_k1 || osu_k2)
+                          : OsuCursorLayout{};
+      const AccuracyHudLayout alay =
+          show_acc_hud ? ComputeAccuracyHudLayout(cv, telemetry, acc_text.c_str())
+                       : AccuracyHudLayout{};
+
       bool can_partial = false;
-      int px = 0, py = 0, pw = 0, ph = 0;
+      int hpx = 0, hpy = 0, hpw = 0, hph = 0;
+      int opx = 0, opy = 0, opw = 0, oph = 0;
+      int apx = 0, apy = 0, apw = 0, aph = 0;
       {
         std::lock_guard<std::mutex> lock(state->overlay_mu);
-        can_partial = state->hud_only_cache_valid &&
-                      state->hud_cache_w == cv.width() &&
-                      state->hud_cache_h == cv.height() &&
-                      state->hud_prev_w > 0 && state->hud_prev_h > 0;
-        px = state->hud_prev_x;
-        py = state->hud_prev_y;
-        pw = state->hud_prev_w;
-        ph = state->hud_prev_h;
-        state->osu_cursor_cache_valid = false;
+        can_partial = state->fs_hud_cache_valid &&
+                      state->fs_hud_cache_w == cv.width() &&
+                      state->fs_hud_cache_h == cv.height();
+        hpx = state->hud_prev_x; hpy = state->hud_prev_y;
+        hpw = state->hud_prev_w; hph = state->hud_prev_h;
+        opx = state->osu_prev_x; opy = state->osu_prev_y;
+        opw = state->osu_prev_w; oph = state->osu_prev_h;
+        apx = state->acc_prev_x; apy = state->acc_prev_y;
+        apw = state->acc_prev_w; aph = state->acc_prev_h;
       }
+
+      int ux0 = cv.width(), uy0 = cv.height(), ux1 = 0, uy1 = 0;
+      auto accum_dirty = [&](int x, int y, int rw, int rh) {
+        if (rw <= 0 || rh <= 0) return;
+        ux0 = std::min(ux0, std::max(0, x));
+        uy0 = std::min(uy0, std::max(0, y));
+        ux1 = std::max(ux1, std::min(cv.width(), x + rw));
+        uy1 = std::max(uy1, std::min(cv.height(), y + rh));
+      };
+
       if (can_partial) {
-        cv.ClearRect(px, py, pw, ph);
-        DrawHoldHudOnOverlay(state, hud_act, hud_el, false, &lay);
-        const int ux0 = std::min(px, lay.bound_x);
-        const int uy0 = std::min(py, lay.bound_y);
-        const int ux1 = std::max(px + pw, lay.bound_x + lay.bound_w);
-        const int uy1 = std::max(py + ph, lay.bound_y + lay.bound_h);
-        state->overlay_vk->MarkDirtyRect(ux0, uy0, ux1 - ux0, uy1 - uy0);
-      } else {
-        DrawHoldHudOnOverlay(state, hud_act, hud_el, true, &lay);
-        state->overlay_vk->MarkDirty();
-      }
-      state->overlay_vk->SetContentRect(lay.bound_x, lay.bound_y, lay.bound_w, lay.bound_h);
-      {
-        std::lock_guard<std::mutex> lock(state->overlay_mu);
-        state->hud_only_cache_valid = true;
-        state->hud_cache_w = cv.width();
-        state->hud_cache_h = cv.height();
-        state->hud_prev_x = lay.bound_x;
-        state->hud_prev_y = lay.bound_y;
-        state->hud_prev_w = lay.bound_w;
-        state->hud_prev_h = lay.bound_h;
-      }
-    } else if (osu_only) {
-      platform::Canvas& cv = *state->overlay_canvas;
-      const OsuCursorLayout clay = ComputeOsuCursorLayout(cv, osu_cx, osu_cy, osu_k1 || osu_k2);
-      bool can_partial = false;
-      int px = 0, py = 0, pw = 0, ph = 0;
-      {
-        std::lock_guard<std::mutex> lock(state->overlay_mu);
-        can_partial = state->osu_cursor_cache_valid &&
-                      state->osu_cache_w == cv.width() &&
-                      state->osu_cache_h == cv.height() &&
-                      state->osu_prev_w > 0 && state->osu_prev_h > 0;
-        px = state->osu_prev_x;
-        py = state->osu_prev_y;
-        pw = state->osu_prev_w;
-        ph = state->osu_prev_h;
-        state->hud_only_cache_valid = false;
-      }
-      if (can_partial) {
-        cv.ClearRect(px, py, pw, ph);
-        DrawOsuCursorOnOverlay(cv, clay, osu_k1, osu_k2);
-        const int ux0 = std::min(px, clay.bound_x);
-        const int uy0 = std::min(py, clay.bound_y);
-        const int ux1 = std::max(px + pw, clay.bound_x + clay.bound_w);
-        const int uy1 = std::max(py + ph, clay.bound_y + clay.bound_h);
-        state->overlay_vk->MarkDirtyRect(ux0, uy0, ux1 - ux0, uy1 - uy0);
+        if (hpw > 0 && hph > 0) { cv.ClearRect(hpx, hpy, hpw, hph); accum_dirty(hpx, hpy, hpw, hph); }
+        if (opw > 0 && oph > 0) { cv.ClearRect(opx, opy, opw, oph); accum_dirty(opx, opy, opw, oph); }
+        if (apw > 0 && aph > 0) { cv.ClearRect(apx, apy, apw, aph); accum_dirty(apx, apy, apw, aph); }
       } else {
         cv.Clear(kRgba(0, 0, 0, 0));
+      }
+
+      if (show_acc_hud) {
+        DrawAccuracyHudOnOverlay(cv, alay, acc_text.c_str());
+        accum_dirty(alay.bound_x, alay.bound_y, alay.bound_w, alay.bound_h);
+      }
+      if (show_osu_cursor) {
         DrawOsuCursorOnOverlay(cv, clay, osu_k1, osu_k2);
+        accum_dirty(clay.bound_x, clay.bound_y, clay.bound_w, clay.bound_h);
+      }
+      if (show_hold_hud) {
+        DrawHoldHudOnOverlay(state, hud_act, hud_el, false, &hlay);
+        accum_dirty(hlay.bound_x, hlay.bound_y, hlay.bound_w, hlay.bound_h);
+      }
+
+      if (can_partial && ux1 > ux0 && uy1 > uy0) {
+        state->overlay_vk->MarkDirtyRect(ux0, uy0, ux1 - ux0, uy1 - uy0);
+      } else {
         state->overlay_vk->MarkDirty();
       }
-      state->overlay_vk->SetContentRect(clay.bound_x, clay.bound_y, clay.bound_w, clay.bound_h);
-      {
-        std::lock_guard<std::mutex> lock(state->overlay_mu);
-        state->osu_cursor_cache_valid = true;
-        state->osu_cache_w = cv.width();
-        state->osu_cache_h = cv.height();
-        state->osu_prev_x = clay.bound_x;
-        state->osu_prev_y = clay.bound_y;
-        state->osu_prev_w = clay.bound_w;
-        state->osu_prev_h = clay.bound_h;
-        state->osu_dirty = false;
+
+      // Compute active content scissor rect (union of currently visible HUD boxes).
+      int cx0 = cv.width(), cy0 = cv.height(), cx1 = 0, cy1 = 0;
+      auto accum_content = [&](int x, int y, int rw, int rh) {
+        if (rw <= 0 || rh <= 0) return;
+        cx0 = std::min(cx0, std::max(0, x));
+        cy0 = std::min(cy0, std::max(0, y));
+        cx1 = std::max(cx1, std::min(cv.width(), x + rw));
+        cy1 = std::max(cy1, std::min(cv.height(), y + rh));
+      };
+      if (show_acc_hud) accum_content(alay.bound_x, alay.bound_y, alay.bound_w, alay.bound_h);
+      if (show_osu_cursor) accum_content(clay.bound_x, clay.bound_y, clay.bound_w, clay.bound_h);
+      if (show_hold_hud) accum_content(hlay.bound_x, hlay.bound_y, hlay.bound_w, hlay.bound_h);
+      if (cx1 > cx0 && cy1 > cy0) {
+        state->overlay_vk->SetContentRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+      } else {
+        state->overlay_vk->SetContentRect(0, 0, 0, 0);
+      }
+
+      std::lock_guard<std::mutex> lock(state->overlay_mu);
+      state->fs_hud_cache_valid = true;
+      state->fs_hud_cache_w = cv.width();
+      state->fs_hud_cache_h = cv.height();
+      state->hud_only_cache_valid = show_hold_hud;
+      state->hud_cache_w = cv.width();
+      state->hud_cache_h = cv.height();
+      state->hud_prev_x = show_hold_hud ? hlay.bound_x : 0;
+      state->hud_prev_y = show_hold_hud ? hlay.bound_y : 0;
+      state->hud_prev_w = show_hold_hud ? hlay.bound_w : 0;
+      state->hud_prev_h = show_hold_hud ? hlay.bound_h : 0;
+      state->osu_cursor_cache_valid = show_osu_cursor;
+      state->osu_cache_w = cv.width();
+      state->osu_cache_h = cv.height();
+      state->osu_prev_x = show_osu_cursor ? clay.bound_x : 0;
+      state->osu_prev_y = show_osu_cursor ? clay.bound_y : 0;
+      state->osu_prev_w = show_osu_cursor ? clay.bound_w : 0;
+      state->osu_prev_h = show_osu_cursor ? clay.bound_h : 0;
+      state->acc_prev_x = show_acc_hud ? alay.bound_x : 0;
+      state->acc_prev_y = show_acc_hud ? alay.bound_y : 0;
+      state->acc_prev_w = show_acc_hud ? alay.bound_w : 0;
+      state->acc_prev_h = show_acc_hud ? alay.bound_h : 0;
+      state->acc_last_text = acc_text;
+      state->acc_dirty = false;
+      state->osu_dirty = false;
+      if (show_osu_cursor) {
         state->last_osu_draw_ns =
             (last_osu_ns == 0 || (now - last_osu_ns) >= 2 * kOverlayFrameNs)
                 ? now
@@ -3589,23 +3916,21 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
         std::lock_guard<std::mutex> lock(state->overlay_mu);
         state->hud_only_cache_valid = false;
         state->osu_cursor_cache_valid = false;
+        state->fs_hud_cache_valid = false;
+        state->hud_prev_w = state->hud_prev_h = 0;
+        state->osu_prev_w = state->osu_prev_h = 0;
+        state->acc_prev_w = state->acc_prev_h = 0;
       }
       state->overlay_vk->SetContentRect(0, 0, 0, 0);
       if (resize_pending) {
         DrawResizePreviewOnOverlay(state);
       } else if (open) {
         DrawMenuOnOverlay(state);
-      } else if (show_osu_cursor) {
-        platform::Canvas& cv = *state->overlay_canvas;
-        cv.Clear(kRgba(0, 0, 0, 0));
-        const OsuCursorLayout clay = ComputeOsuCursorLayout(cv, osu_cx, osu_cy, osu_k1 || osu_k2);
-        DrawOsuCursorOnOverlay(cv, clay, osu_k1, osu_k2);
       }
       if (show_hold_hud) {
         const HoldAction hud_act = holding ? hold_action : HoldAction::kQuit;
         const int64_t hud_el = holding ? hold_elapsed_ns : kHoldDurationNs;
-        DrawHoldHudOnOverlay(state, hud_act, hud_el,
-                             !open && !resize_pending && !show_osu_cursor);
+        DrawHoldHudOnOverlay(state, hud_act, hud_el, !open && !resize_pending);
       }
       state->overlay_vk->MarkDirty();
     }
@@ -3618,6 +3943,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
             (last_perf_ns == 0 || (now - last_perf_ns) >= 2 * kPerfPeriodNs)
                 ? now
                 : (last_perf_ns + kPerfPeriodNs);
+        if (has_telemetry) state->last_perf_scene = telemetry.scene_name;
       }
       if (hud_tick || (show_hold_hud && dirty)) {
         state->last_hud_draw_ns =
@@ -3739,8 +4065,12 @@ void HostWindow::OverlaySetOpen(bool open) {
     state_->osu_bind_slot = 0;
     state_->overlay_pointer_captured = false;
     state_->overlay_dirty = true;
+    state_->fs_hud_cache_valid = false;
     if (!open && phx::GetConfig().osu_mode) {
       state_->osu_dirty = true;
+    }
+    if (!open && phx::GetConfig().show_accuracy) {
+      state_->acc_dirty = true;
     }
     phx::GetConfig().overlay_open = open;
   }
@@ -3768,8 +4098,10 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
 
     const int scale = state_->scale > 0 ? state_->scale : 1;
     const int panel_log_w = PanelWidthFor(state_->width, state_->height);
+    const int page = state_->overlay_page;
+    const int row_count = RowCountForPage(page);
     const PanelLayout l = LayoutFor(panel_log_w * scale, static_cast<int>(state_->height) * scale,
-                                    phx::GetConfig().show_perf);
+                                    phx::GetConfig().show_perf, row_count);
     const int px = static_cast<int>(norm_x * static_cast<float>(state_->width * scale));
     const int py = static_cast<int>(norm_y * static_cast<float>(state_->height * scale));
     const bool inside_panel = (px >= 0 && px < l.body_w);
@@ -3794,8 +4126,8 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
     consumed = true;
 
     const bool hit_close = inside_panel && CloseButtonHit(l, px, py);
-    const int row = (inside_panel && !hit_close) ? RowAt(l, px, py) : -1;
-    const int osu_sub = OsuSubHit(l, row, px, py);
+    const int row = (inside_panel && !hit_close) ? RowAt(l, row_count, px, py) : -1;
+    const int osu_sub = OsuSubHit(l, page, row, px, py);
 
     if (action == 0 /*down*/) {
       state_->overlay_pointer_captured = true;
@@ -3805,7 +4137,10 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       state_->overlay_hover_close = hit_close;
       state_->overlay_hover_row = row;
       state_->overlay_hover_osu_sub = osu_sub;
-      if (row >= 0) phx::GetConfig().overlay_row = row;
+      if (row >= 0) {
+        if (page == 1) state_->overlay_more_row = row;
+        else phx::GetConfig().overlay_row = row;
+      }
       state_->overlay_dirty = true;
       should_wake = true;
     } else if (action == 1 /*up*/) {
@@ -3822,9 +4157,11 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       if (pressed_close && hit_close) {
         toggle_close = true;
       } else if (row >= 0 && row == pressed_row) {
-        if (row == kOsuRowIndex && (osu_sub == 1 || osu_sub == 2) && osu_sub == pressed_osu_sub) {
+        if (page == 1 && row == kOsuRowIndex && (osu_sub == 1 || osu_sub == 2) &&
+            osu_sub == pressed_osu_sub) {
           state_->osu_bind_slot = (state_->osu_bind_slot == osu_sub) ? 0 : osu_sub;
-        } else if (row == kOsuRowIndex && (pressed_osu_sub == 1 || pressed_osu_sub == 2)) {
+        } else if (page == 1 && row == kOsuRowIndex &&
+                   (pressed_osu_sub == 1 || pressed_osu_sub == 2)) {
           // Released off the key pill: don't accidentally toggle osu mode.
         } else {
           const bool was_osu = phx::GetConfig().osu_mode;
@@ -3899,8 +4236,8 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
     {
       std::lock_guard<std::mutex> lock(state_->overlay_mu);
       const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
-      if (state_->overlay_open && state_->osu_bind_slot != 0 && !ctrl &&
-          keycode != kEvdevKeyTab) {
+      if (state_->overlay_open && state_->overlay_page == 1 && state_->osu_bind_slot != 0 &&
+          !ctrl && keycode != kEvdevKeyTab) {
         handled_bind = true;
         if (pressed) {
           if (keycode == kEvdevKeyEsc) {
@@ -3972,8 +4309,12 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
         state_->osu_bind_slot = 0;
         state_->overlay_pointer_captured = false;
         state_->overlay_dirty = true;
+        state_->fs_hud_cache_valid = false;
         if (!next_open && phx::GetConfig().osu_mode) {
           state_->osu_dirty = true;
+        }
+        if (!next_open && phx::GetConfig().show_accuracy) {
+          state_->acc_dirty = true;
         }
         phx::GetConfig().overlay_open = next_open;
         wake = true;
@@ -3991,6 +4332,14 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   if (keycode == kEvdevKeyEsc) {
     bool close_menu = false;
     bool wake = false;
+    bool short_esc = false;
+    bool in_level = false;
+    bool in_collections = false;
+    bool in_chapter_sel = false;
+    int32_t build_index = -1;
+    bool has_tel = false;
+    bool opt_esc_pause = false;
+    bool opt_esc_back = false;
     {
       std::lock_guard<std::mutex> lock(state_->overlay_mu);
       const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
@@ -3999,13 +4348,33 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
       if (released) {
         state_->esc_suppressed_until_release = false;
         if (state_->hold_action != HoldAction::kNone) {
-          state_->last_esc_cancel_ns = now;
-          state_->last_esc_cancel_action = state_->hold_action;
-          state_->last_esc_cancel_start_ns = state_->hold_start_ns;
+          const HoldAction prev_act = state_->hold_action;
+          const int64_t held_ns = std::max<int64_t>(0, now - state_->hold_start_ns);
+          const int64_t show_delay =
+              (prev_act == HoldAction::kRetryLevel) ? kRetryShowDelayNs : kHoldShowDelayNs;
+          const bool was_shown = (held_ns >= show_delay);
+          if (prev_act == HoldAction::kQuit && !ctrl && !is_open && held_ns < kHoldShowDelayNs) {
+            short_esc = true;
+            has_tel = state_->has_game_telemetry;
+            in_level = state_->game_telemetry.in_level != 0;
+            in_collections = state_->game_telemetry.in_collections != 0;
+            in_chapter_sel = state_->game_telemetry.in_chapter_sel != 0;
+            build_index = state_->game_telemetry.build_index;
+            const phx::Config& cfg = phx::GetConfig();
+            opt_esc_pause = cfg.esc_pause_in_game;
+            opt_esc_back = cfg.esc_back_nav;
+            state_->last_esc_cancel_action = HoldAction::kNone;
+          } else {
+            state_->last_esc_cancel_ns = now;
+            state_->last_esc_cancel_action = prev_act;
+            state_->last_esc_cancel_start_ns = state_->hold_start_ns;
+          }
           state_->hold_action = HoldAction::kNone;
           state_->hold_start_ns = 0;
-          state_->overlay_dirty = true;
-          wake = state_->overlay_ok;
+          if (was_shown) {
+            state_->overlay_dirty = true;
+            wake = state_->overlay_ok;
+          }
         }
       } else if (pressed) {
         if (ctrl) {
@@ -4019,7 +4388,6 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
             state_->hold_start_ns =
                 resume_bounce ? state_->last_esc_cancel_start_ns : now;
             state_->last_esc_cancel_action = HoldAction::kNone;
-            state_->overlay_dirty = true;
             wake = state_->overlay_ok;
           }
         } else if (is_open) {
@@ -4038,15 +4406,61 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
             state_->hold_start_ns =
                 resume_bounce ? state_->last_esc_cancel_start_ns : now;
             state_->last_esc_cancel_action = HoldAction::kNone;
-            state_->overlay_dirty = true;
             wake = state_->overlay_ok;
           }
         }
       }
     }
+    if (short_esc) {
+      if (has_tel && in_level && opt_esc_pause) {
+        QueueGameAction(kPhxGameActionPause);
+      } else if (has_tel && opt_esc_back && !in_level && !in_collections && !in_chapter_sel &&
+                 build_index >= 6 && build_index != 11 && build_index != 24) {
+        QueueGameAction(kPhxGameActionBack);
+      }
+    }
     if (close_menu) OverlaySetOpen(false);
     if (wake) WakeOverlay(state_);
     return true;
+  }
+
+  if (keycode == kEvdevKeyGrave) {
+    bool wake = false;
+    bool handled_tilde = false;
+    {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      const phx::Config& cfg = phx::GetConfig();
+      const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
+      const bool in_level = state_->has_game_telemetry && state_->game_telemetry.in_level != 0;
+      const int64_t now = MonoNs();
+      if (released) {
+        state_->tilde_suppressed_until_release = false;
+        if (state_->hold_action == HoldAction::kRetryLevel) {
+          const int64_t held_ns = std::max<int64_t>(0, now - state_->hold_start_ns);
+          state_->hold_action = HoldAction::kNone;
+          state_->hold_start_ns = 0;
+          if (held_ns >= kRetryShowDelayNs) {
+            state_->overlay_dirty = true;
+          }
+          wake = state_->overlay_ok;
+          handled_tilde = true;
+        }
+      } else if (pressed) {
+        if (!state_->overlay_open && !ctrl && !state_->resize_pending &&
+            cfg.tilde_retry_in_game && in_level && !state_->tilde_suppressed_until_release) {
+          if (state_->hold_action != HoldAction::kRetryLevel || state_->hold_start_ns == 0) {
+            state_->hold_action = HoldAction::kRetryLevel;
+            state_->hold_start_ns = now;
+            wake = state_->overlay_ok;
+          }
+          handled_tilde = true;
+        }
+      } else if (state_->hold_action == HoldAction::kRetryLevel) {
+        handled_tilde = true;
+      }
+    }
+    if (wake) WakeOverlay(state_);
+    if (handled_tilde) return true;
   }
 
   bool is_open = false;
@@ -4107,26 +4521,29 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   {
     std::lock_guard<std::mutex> lock(state_->overlay_mu);
     phx::Config& cfg = phx::GetConfig();
-    const int row = ((cfg.overlay_row % kRowCount) + kRowCount) % kRowCount;
+    const int page = state_->overlay_page;
+    const int row_count = RowCountForPage(page);
+    int& row_ref = (page == 1) ? state_->overlay_more_row : cfg.overlay_row;
+    const int row = ((row_ref % row_count) + row_count) % row_count;
     bool setting_changed = false;
     switch (keycode) {
       case kEvdevKeyUp:
         state_->osu_bind_slot = 0;
-        cfg.overlay_row = (row + kRowCount - 1) % kRowCount;
+        row_ref = (row + row_count - 1) % row_count;
         break;
       case kEvdevKeyDown:
         state_->osu_bind_slot = 0;
-        cfg.overlay_row = (row + 1) % kRowCount;
+        row_ref = (row + 1) % row_count;
         break;
       case kEvdevKeyLeft:
-        if (row == kOsuRowIndex) {
+        if (page == 1 && row == kOsuRowIndex) {
           state_->osu_bind_slot = (state_->osu_bind_slot == 1) ? 0 : 1;
         } else {
           setting_changed = ActivateRowLocked(state_, row, -1);
         }
         break;
       case kEvdevKeyRight:
-        if (row == kOsuRowIndex) {
+        if (page == 1 && row == kOsuRowIndex) {
           state_->osu_bind_slot = (state_->osu_bind_slot == 2) ? 0 : 2;
         } else {
           setting_changed = ActivateRowLocked(state_, row, 1);
@@ -4449,6 +4866,80 @@ void HostWindowSetGeometry(uint64_t* x, Vec128*) {
   x[0] = 0;
 }
 
+// phx.game.telemetry (const PhxGameTelemetry* report) -> (action_seq << 32) | action_code
+void HostGameTelemetry(uint64_t* x, Vec128*) {
+  const auto* report =
+      reinterpret_cast<const platform::PhxGameTelemetry*>(static_cast<uintptr_t>(x[0]));
+  if (!report || report->size != sizeof(platform::PhxGameTelemetry)) {
+    x[0] = 0;
+    return;
+  }
+
+  platform::PhxGameTelemetry snap = *report;
+  snap.scene_name[sizeof(snap.scene_name) - 1] = '\0';
+
+  uint64_t packed_action = 0;
+  {
+    std::lock_guard<std::mutex> lock(platform::g_game_mu);
+    const bool scene_switched =
+        !platform::g_game_telemetry_valid ||
+        (std::strcmp(platform::g_game_telemetry.scene_name, snap.scene_name) != 0);
+    if (scene_switched && snap.scene_name[0] != '\0') {
+      std::fprintf(stderr, "[phx] game: scene=%s (idx=%d level=%d)\n",
+                   snap.scene_name, snap.build_index, static_cast<int>(snap.in_level));
+    }
+    platform::g_game_telemetry = snap;
+    platform::g_game_telemetry_valid = true;
+    if (platform::g_pending_action_code != platform::kPhxGameActionNone) {
+      if (snap.ack_action_seq == platform::g_pending_action_seq ||
+          (platform::MonoNs() - platform::g_pending_action_ns) > 2000000000LL) {
+        platform::g_pending_action_code = platform::kPhxGameActionNone;
+      } else {
+        packed_action = (static_cast<uint64_t>(platform::g_pending_action_seq) << 32) |
+                        static_cast<uint64_t>(platform::g_pending_action_code);
+      }
+    }
+  }
+
+  for (platform::HostWindow* window : platform::SnapshotWindows()) {
+    platform::WindowState* st = window->MutableState();
+    if (!st) continue;
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> lock(st->overlay_mu);
+      const bool level_changed =
+          !st->has_game_telemetry || (st->game_telemetry.in_level != snap.in_level);
+      const bool scene_changed =
+          !st->has_game_telemetry ||
+          (std::strcmp(st->game_telemetry.scene_name, snap.scene_name) != 0);
+      const bool score_changed =
+          !st->has_game_telemetry ||
+          st->game_telemetry.perfect != snap.perfect ||
+          st->game_telemetry.good != snap.good ||
+          st->game_telemetry.bad != snap.bad ||
+          st->game_telemetry.miss != snap.miss ||
+          st->game_telemetry.has_score_rect != snap.has_score_rect ||
+          (std::abs(st->game_telemetry.score_right_x - snap.score_right_x) > 0.001f) ||
+          (std::abs(st->game_telemetry.score_bottom_y - snap.score_bottom_y) > 0.001f);
+      st->game_telemetry = snap;
+      st->has_game_telemetry = true;
+      const phx::Config& cfg = phx::GetConfig();
+      if (st->overlay_ok) {
+        if (st->overlay_open && cfg.show_perf && scene_changed) {
+          st->overlay_dirty = true;
+          wake = true;
+        }
+        if (!st->overlay_open && cfg.show_accuracy && (level_changed || (snap.in_level && score_changed))) {
+          st->acc_dirty = true;
+          wake = true;
+        }
+      }
+    }
+    if (wake) platform::WakeOverlay(st);
+  }
+  x[0] = packed_action;
+}
+
 }  // namespace
 
 platform::HostWindow* WindowFromToken(uint64_t token) {
@@ -4495,6 +4986,7 @@ void RegisterWindowHostFns() {
   RegisterHostFn("phx.window.geometry", HostWindowGeometry);
   RegisterHostFn("phx.window.set_geometry", HostWindowSetGeometry);
   RegisterHostFn("phx.window.buffer_scale", HostWindowBufferScale);
+  RegisterHostFn("phx.game.telemetry", HostGameTelemetry);
 }
 
 

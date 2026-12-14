@@ -237,6 +237,10 @@ static inline uint64_t phx_hc5(const char *name, uint64_t a0, uint64_t a1, uint6
 #define PHX_HC_IDENTITY_DEVICE_MODEL "phx.identity.device_model"
 #define PHX_HC_IDENTITY_MANUFACTURER "phx.identity.manufacturer"
 
+/* Live Unity scene & score telemetry + host->guest quick action channel.
+ * (const PhxGameTelemetry* report) -> (action_seq << 32) | action_code */
+#define PHX_HC_GAME_TELEMETRY "phx.game.telemetry"
+
 // ---------------------------------------------------------------------------
 // Shared enums for the argument packing above.  Kept next to the names so both
 // sides of a call read the same numbers.
@@ -262,6 +266,39 @@ enum {
   PHX_AUDIO_FORMAT_S16 = 1,
   PHX_AUDIO_FORMAT_FLOAT = 2,
 };
+
+enum {
+  PHX_GAME_ACTION_NONE = 0,
+  PHX_GAME_ACTION_PAUSE = 1,
+  PHX_GAME_ACTION_RETRY = 2,
+  PHX_GAME_ACTION_BACK = 3,
+};
+
+typedef struct PhxGameTelemetry {
+  uint32_t size;
+  int32_t build_index;
+  uint8_t in_level;
+  uint8_t is_playing;
+  uint8_t is_paused;
+  uint8_t in_collections;
+  uint8_t in_chapter_sel;
+  uint8_t has_score_rect;
+  uint8_t reserved0;
+  uint8_t reserved1;
+  int32_t perfect;
+  int32_t good;
+  int32_t bad;
+  int32_t miss;
+  int32_t combo;
+  int32_t max_combo;
+  float score;
+  float percent;
+  float score_right_x;
+  float score_bottom_y;
+  float score_height;
+  uint32_t ack_action_seq;
+  char scene_name[128];
+} PhxGameTelemetry;
 
 // Reads a host environment variable ("PHX_*") into `buffer`.
 //

@@ -194,6 +194,14 @@ void LoadConfig() {
       c.osu_key1 = ParseOsuKey(val, c.osu_key1);
     } else if (key == "osu_key2") {
       c.osu_key2 = ParseOsuKey(val, c.osu_key2);
+    } else if (key == "show_accuracy") {
+      c.show_accuracy = ParseBool(val, c.show_accuracy);
+    } else if (key == "esc_pause_in_game") {
+      c.esc_pause_in_game = ParseBool(val, c.esc_pause_in_game);
+    } else if (key == "tilde_retry_in_game") {
+      c.tilde_retry_in_game = ParseBool(val, c.tilde_retry_in_game);
+    } else if (key == "esc_back_nav") {
+      c.esc_back_nav = ParseBool(val, c.esc_back_nav);
     }
   }
   SetActiveFlipMode(c.flip_mode);
@@ -234,7 +242,11 @@ bool SaveConfig(std::string* why) {
       << "flip_mode = " << int(c.flip_mode) << "\n"
       << "osu_mode = " << (c.osu_mode ? 1 : 0) << "\n"
       << "osu_key1 = " << OsuKeyName(c.osu_key1) << "\n"
-      << "osu_key2 = " << OsuKeyName(c.osu_key2) << "\n";
+      << "osu_key2 = " << OsuKeyName(c.osu_key2) << "\n"
+      << "show_accuracy = " << (c.show_accuracy ? 1 : 0) << "\n"
+      << "esc_pause_in_game = " << (c.esc_pause_in_game ? 1 : 0) << "\n"
+      << "tilde_retry_in_game = " << (c.tilde_retry_in_game ? 1 : 0) << "\n"
+      << "esc_back_nav = " << (c.esc_back_nav ? 1 : 0) << "\n";
     if (!f.good()) {
       std::remove(tmp.c_str());
       if (why) *why = "write failed (disk full?) for " + tmp;

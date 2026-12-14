@@ -81,6 +81,7 @@ sources=(
   "$here/support/il2cpp_data.cpp"
   "$here/support/il2cpp_lookup_hook.cpp"
   "$here/support/engine_state.cpp"
+  "$here/support/game_state.cpp"
   "$here/support/managed_exception_trace.cpp"
   "$here/support/tap_sdk_bridge.cpp"
   "$here/support/tapsdk_pump.cpp"
