@@ -71,6 +71,12 @@
 namespace phx {
 namespace platform {
 
+enum class HoldAction : uint8_t {
+  kNone = 0,
+  kQuit = 1,
+  kRestart = 2,
+};
+
 // Opaque holder declared in window.h.  Keeping the Wayland objects in a struct
 // defined here means no Wayland type leaks into any other translation unit.
 struct WindowState {
@@ -123,6 +129,11 @@ struct WindowState {
   int64_t overlay_last_perf_ns = 0;
   int last_drawn_status = -1;
   std::string cached_device_model;
+  bool ctrl_left_held = false;
+  bool ctrl_right_held = false;
+  bool esc_suppressed_until_release = false;
+  HoldAction hold_action = HoldAction::kNone;
+  int64_t hold_start_ns = 0;
 
   // Dedicated host event/overlay thread so the TAB panel stays responsive and
   // can restart the game even when the guest/render thread is completely wedged.
@@ -944,7 +955,9 @@ const wl_touch_listener kTouchListener = {
 constexpr uint32_t kEvdevKeyEsc = 1;
 constexpr uint32_t kEvdevKeyTab = 15;
 constexpr uint32_t kEvdevKeyEnter = 28;
+constexpr uint32_t kEvdevKeyLeftCtrl = 29;
 constexpr uint32_t kEvdevKeySpace = 57;
+constexpr uint32_t kEvdevKeyRightCtrl = 97;
 constexpr uint32_t kEvdevKeyUp = 103;
 constexpr uint32_t kEvdevKeyLeft = 105;
 constexpr uint32_t kEvdevKeyRight = 106;
@@ -958,8 +971,43 @@ void KeyboardKeymap(void*, wl_keyboard*, uint32_t, int32_t fd, uint32_t size) {
   if (fd >= 0) ::close(fd);
 }
 
-void KeyboardEnter(void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {}
-void KeyboardLeave(void*, wl_keyboard*, uint32_t, wl_surface*) {}
+void KeyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface*, wl_array* keys) {
+  auto* st = static_cast<WindowState*>(data);
+  if (!st) return;
+  bool left_ctrl = false;
+  bool right_ctrl = false;
+  if (keys && keys->data) {
+    const auto* k = static_cast<const uint32_t*>(keys->data);
+    const size_t n = keys->size / sizeof(uint32_t);
+    for (size_t i = 0; i < n; ++i) {
+      if (k[i] == kEvdevKeyLeftCtrl) left_ctrl = true;
+      if (k[i] == kEvdevKeyRightCtrl) right_ctrl = true;
+    }
+  }
+  std::lock_guard<std::mutex> lock(st->overlay_mu);
+  st->ctrl_left_held = left_ctrl;
+  st->ctrl_right_held = right_ctrl;
+  st->esc_suppressed_until_release = false;
+}
+
+void KeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
+  auto* st = static_cast<WindowState*>(data);
+  if (!st) return;
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> lock(st->overlay_mu);
+    st->ctrl_left_held = false;
+    st->ctrl_right_held = false;
+    st->esc_suppressed_until_release = false;
+    if (st->hold_action != HoldAction::kNone) {
+      st->hold_action = HoldAction::kNone;
+      st->hold_start_ns = 0;
+      st->overlay_dirty = true;
+      wake = true;
+    }
+  }
+  if (wake) WakeOverlay(st);
+}
 
 void KeyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t time,
                  uint32_t key, uint32_t state) {
@@ -971,8 +1019,26 @@ void KeyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t time,
   st->window->OverlayHandleKey(key, state);
 }
 
-void KeyboardModifiers(void*, wl_keyboard*, uint32_t, uint32_t, uint32_t,
-                       uint32_t, uint32_t) {}
+void KeyboardModifiers(void* data, wl_keyboard*, uint32_t, uint32_t mods_depressed,
+                       uint32_t, uint32_t, uint32_t) {
+  auto* st = static_cast<WindowState*>(data);
+  if (!st) return;
+  if (mods_depressed == 0) {
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> lock(st->overlay_mu);
+      st->ctrl_left_held = false;
+      st->ctrl_right_held = false;
+      if (st->hold_action == HoldAction::kRestart) {
+        st->hold_action = HoldAction::kNone;
+        st->hold_start_ns = 0;
+        st->overlay_dirty = true;
+        wake = true;
+      }
+    }
+    if (wake) WakeOverlay(st);
+  }
+}
 void KeyboardRepeatInfo(void*, wl_keyboard*, int32_t, int32_t) {}
 
 const wl_keyboard_listener kKeyboardListener = {
@@ -1787,12 +1853,12 @@ struct MenuRow {
 };
 
 constexpr MenuRow kMenuRows[] = {
-    {RowKind::kFlipMode, "画面与触控翻转", "180° 转板 · 即时生效"},
+    {RowKind::kFlipMode, "画面与触控翻转", "Ctrl+Tab 切换 180° 转板 · 即时生效"},
     {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率与设备"},
     {RowKind::kLogLevel, "日志级别", "LOG LEVEL · 运行日志"},
     {RowKind::kRenderDevice, "渲染设备", "RENDERER · 下次启动生效"},
     {RowKind::kLanguage, "游戏语言", "LANGUAGE · 下次启动生效"},
-    {RowKind::kReset, "重启游戏", "RESTART · 卡死时可强制复位"},
+    {RowKind::kReset, "重启游戏", "Ctrl+Esc 长按 3s · 卡死可强制复位"},
 };
 
 constexpr int kRowCount = static_cast<int>(sizeof(kMenuRows) / sizeof(kMenuRows[0]));
@@ -2396,7 +2462,10 @@ void DrawMenuOnOverlay(WindowState* state) {
   const int64_t last_swap = state->last_swap_atomic_ns.load(std::memory_order_acquire);
   const bool stalled = first_frame && last_swap > 0 && (now_ns - last_swap > 1500000000LL);
 
-  const PanelLayout lay = LayoutFor(w, h, cfg.show_perf);
+  const uint32_t eff_w = win_w ? win_w : static_cast<uint32_t>(w / std::max(1, scale));
+  const uint32_t eff_h = win_h ? win_h : static_cast<uint32_t>(h / std::max(1, scale));
+  const int panel_w = std::min(w, PanelWidthFor(eff_w, eff_h) * std::max(1, scale));
+  const PanelLayout lay = LayoutFor(panel_w, h, cfg.show_perf);
   const float s = lay.s;
   const int pad = lay.pad;
   const int body_w = lay.body_w;
@@ -2658,10 +2727,110 @@ void DrawMenuOnOverlay(WindowState* state) {
   }
 
   // ---- Footer ----
-  const int f_foot = std::max(10, static_cast<int>(std::lround(13.5f * s)));
+  const int f_foot = std::max(10, static_cast<int>(std::lround(12.5f * s)));
   cv.FillRect(pad, lay.footer_y, lay.row_w, 1, kRgba(42, 54, 74, 180));
   const int fy = lay.footer_y + (h - lay.footer_y - cv.LineHeight(f_foot)) / 2 + cv.Ascent(f_foot);
-  cv.DrawText(pad, fy, "↑↓ 选择   ←→ / Enter / 点击 确认   TAB / Esc 关闭", kTextDim, f_foot);
+  DrawTextEllipsis(cv, pad, fy, lay.row_w,
+                   "Ctrl+Tab 转板   长按Esc 3s 退出   Ctrl+Esc 3s 重启", kTextDim, f_foot);
+}
+
+constexpr int64_t kHoldDurationNs = 3000000000LL;  // 3.0 seconds
+
+void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed_ns,
+                          bool clear_canvas) {
+  if (!state || !state->overlay_canvas || action == HoldAction::kNone) return;
+  platform::Canvas& cv = *state->overlay_canvas;
+  const int w = cv.width();
+  const int h = cv.height();
+  if (w <= 0 || h <= 0) return;
+
+  if (clear_canvas) {
+    cv.Clear(kRgba(0, 0, 0, 0));
+  }
+
+  const float s = std::clamp(static_cast<float>(h) / 720.0f, 0.55f, 4.0f);
+  const int margin_x = static_cast<int>(std::lround(36.0f * s));
+  const int card_w = std::clamp(static_cast<int>(std::lround(430.0f * s)), 240,
+                                std::max(240, w - margin_x));
+  const int pad_x = std::max(12, static_cast<int>(std::lround(24.0f * s)));
+  const int pad_y = std::max(10, static_cast<int>(std::lround(18.0f * s)));
+
+  const int f_title = std::max(14, static_cast<int>(std::lround(23.0f * s)));
+  const int f_time = std::max(13, static_cast<int>(std::lround(20.0f * s)));
+  const int f_sub = std::max(10, static_cast<int>(std::lround(14.5f * s)));
+
+  const int lh_title = cv.LineHeight(f_title);
+  const int lh_sub = cv.LineHeight(f_sub);
+  const int line_gap = std::max(6, static_cast<int>(std::lround(8.0f * s)));
+  const int box_h = pad_y * 2 + lh_title + line_gap + lh_sub;
+  const int bar_gap = std::max(4, static_cast<int>(std::lround(5.0f * s)));
+  const int bar_h = std::max(8, static_cast<int>(std::lround(12.0f * s)));
+  const int total_h = box_h + bar_gap + bar_h;
+
+  const int x0 = (w - card_w) / 2;
+  const int y0 = (h - total_h) / 2;
+  const int bar_y = y0 + box_h + bar_gap;
+
+  // Rectangular drop shadow behind both the info box and the progress bar below it.
+  const int sh_off = std::max(2, static_cast<int>(std::lround(4.0f * s)));
+  const int sh_pad = std::max(4, static_cast<int>(std::lround(8.0f * s)));
+  cv.FillRect(x0 - sh_pad, y0 - sh_pad + sh_off, card_w + 2 * sh_pad,
+              total_h + 2 * sh_pad, kRgba(0, 0, 0, 72));
+  cv.FillRect(x0 - sh_pad / 2, y0 - sh_pad / 2 + sh_off / 2, card_w + sh_pad,
+              total_h + sh_pad, kRgba(0, 0, 0, 115));
+
+  // Main rectangular prompt box.
+  cv.FillRect(x0, y0, card_w, box_h, kRgba(12, 16, 24, 244));
+  const int bt = std::max(1, static_cast<int>(std::lround(1.5f * s)));
+  const Rgba border_c = kRgba(210, 68, 76, 225);
+  cv.FillRect(x0, y0, card_w, bt, border_c);
+  cv.FillRect(x0, y0 + box_h - bt, card_w, bt, border_c);
+  cv.FillRect(x0, y0, bt, box_h, border_c);
+  cv.FillRect(x0 + card_w - bt, y0, bt, box_h, border_c);
+  const int accent_w = std::max(3, static_cast<int>(std::lround(4.0f * s)));
+  cv.FillRect(x0, y0, accent_w, box_h, kRgba(244, 63, 78, 255));
+
+  const bool is_restart = (action == HoldAction::kRestart);
+  const char* title = is_restart ? "正在重启游戏" : "正在退出游戏";
+  const char* subtitle = is_restart
+      ? "继续按住 Ctrl+Esc 3 秒立即重启 · 松开取消"
+      : "继续按住 Esc 3 秒退出 · 松开取消";
+  const double lin = std::clamp(
+      static_cast<double>(elapsed_ns) / static_cast<double>(kHoldDurationNs), 0.0, 1.0);
+  const double rem_s = std::max(0.0, 3.0 * (1.0 - lin));
+  char timer_buf[32];
+  std::snprintf(timer_buf, sizeof timer_buf, "%.1fs", rem_s);
+
+  const int title_y = y0 + pad_y + cv.Ascent(f_title);
+  cv.DrawText(x0 + pad_x, title_y, title, kTextPrimary, f_title);
+
+  const int time_w = cv.MeasureText(timer_buf, f_time);
+  const int time_y =
+      y0 + pad_y + (lh_title - cv.LineHeight(f_time)) / 2 + cv.Ascent(f_time);
+  cv.DrawText(x0 + card_w - pad_x - time_w, time_y, timer_buf,
+              kRgba(255, 110, 118, 255), f_time);
+
+  const int sub_y = y0 + pad_y + lh_title + line_gap + cv.Ascent(f_sub);
+  DrawTextEllipsis(cv, x0 + pad_x, sub_y, std::max(40, card_w - 2 * pad_x),
+                   subtitle, kTextDim, f_sub);
+
+  // Rectangular red non-linear progress bar directly below the prompt box.
+  cv.FillRect(x0, bar_y, card_w, bar_h, kRgba(26, 16, 20, 240));
+  const Rgba track_bd = kRgba(110, 38, 44, 220);
+  cv.FillRect(x0, bar_y, card_w, 1, track_bd);
+  cv.FillRect(x0, bar_y + bar_h - 1, card_w, 1, track_bd);
+  cv.FillRect(x0, bar_y, 1, bar_h, track_bd);
+  cv.FillRect(x0 + card_w - 1, bar_y, 1, bar_h, track_bd);
+
+  // Smooth ease-out curve (fast visible start, gradual deceleration toward 100%).
+  const double eased = 1.0 - std::pow(1.0 - lin, 2.4);
+  const int fill_w = std::clamp(static_cast<int>(std::lround(eased * card_w)), 0, card_w);
+  if (fill_w > 0) {
+    cv.FillRectHGradient(x0, bar_y, fill_w, bar_h,
+                         kRgba(208, 30, 44, 255), kRgba(255, 84, 92, 255));
+    const int tip_w = std::min(fill_w, std::max(2, static_cast<int>(std::lround(3.0f * s))));
+    cv.FillRect(x0 + fill_w - tip_w, bar_y, tip_w, bar_h, kRgba(255, 180, 180, 255));
+  }
 }
 
 void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_periodic_tick,
@@ -2669,13 +2838,17 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   *need_quick_retry = false;
   *want_periodic_tick = false;
   *next_tick_ms = 100;
-  if (!state || !state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
+  if (!state) return;
 
+  const int64_t now = MonoNs();
   bool open = false;
   bool resize_pending = false;
   bool dirty = false;
   bool retry = false;
   bool show_perf = false;
+  HoldAction hold_action = HoldAction::kNone;
+  HoldAction completed = HoldAction::kNone;
+  int64_t hold_elapsed_ns = 0;
   uint32_t want_w = 0, want_h = 0;
   int scale = 1;
   int64_t last_perf_ns = 0;
@@ -2688,16 +2861,53 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     show_perf = phx::GetConfig().show_perf;
     scale = state->scale > 0 ? state->scale : 1;
     last_perf_ns = state->overlay_last_perf_ns;
+    hold_action = state->hold_action;
+    if (hold_action != HoldAction::kNone) {
+      hold_elapsed_ns = std::max<int64_t>(0, now - state->hold_start_ns);
+      if (hold_elapsed_ns >= kHoldDurationNs) {
+        completed = hold_action;
+        state->hold_action = HoldAction::kNone;
+        state->hold_start_ns = 0;
+        state->overlay_dirty = true;
+        hold_action = HoldAction::kNone;
+        dirty = true;
+      }
+    }
     if (resize_pending) {
       want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
       want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
+    } else if (hold_action != HoldAction::kNone) {
+      want_w = state->width;
+      want_h = state->height;
     } else {
       want_w = static_cast<uint32_t>(PanelWidthFor(state->width, state->height));
       want_h = state->height;
     }
   }
 
-  const bool should_be_visible = open || resize_pending;
+  if (completed == HoldAction::kQuit) {
+    state->closed = true;
+  } else if (completed == HoldAction::kRestart) {
+    std::string why;
+    if (!phx::SaveConfig(&why)) {
+      std::fprintf(stderr, "[phx] overlay: could not save before reset: %s\n", why.c_str());
+    }
+    ResetGame();
+  }
+
+  if (hold_action != HoldAction::kNone) {
+    *want_periodic_tick = true;
+    *next_tick_ms = state->overlay_ok
+                        ? 16
+                        : std::min<int64_t>(
+                              100, std::max<int64_t>(
+                                       5, (kHoldDurationNs - hold_elapsed_ns) / 1000000LL + 1));
+  }
+
+  if (!state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
+
+  const bool holding = (hold_action != HoldAction::kNone);
+  const bool should_be_visible = open || resize_pending || holding;
   if (state->overlay_vk->visible() != should_be_visible) {
     state->overlay_vk->SetVisible(should_be_visible);
     if (should_be_visible) dirty = true;
@@ -2720,7 +2930,6 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
   }
 
-  const int64_t now = MonoNs();
   constexpr int64_t kPerfPeriodNs = 250 * 1000 * 1000LL;  // 4 Hz stats refresh
   bool perf_tick = false;
   if (open && !resize_pending) {
@@ -2736,22 +2945,26 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       const int64_t elapsed = now - last_perf_ns;
       if (elapsed >= kPerfPeriodNs) {
         perf_tick = true;
-        *next_tick_ms = 250;
+        *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, 250) : 250;
       } else {
-        *next_tick_ms = std::max<int64_t>(16, (kPerfPeriodNs - elapsed) / 1000000LL);
+        const int64_t wait_ms = std::max<int64_t>(16, (kPerfPeriodNs - elapsed) / 1000000LL);
+        *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, wait_ms) : wait_ms;
       }
     } else if (first_frame && !stalled) {
       // Check lazily once per 500ms if the game stalls while Perf HUD is hidden.
       *want_periodic_tick = true;
-      *next_tick_ms = 500;
+      *next_tick_ms = holding ? std::min<int64_t>(*next_tick_ms, 500) : 500;
     }
   }
 
-  if (dirty || perf_tick) {
+  if (dirty || perf_tick || holding) {
     if (resize_pending) {
       DrawResizePreviewOnOverlay(state);
-    } else {
+    } else if (open) {
       DrawMenuOnOverlay(state);
+    }
+    if (holding) {
+      DrawHoldHudOnOverlay(state, hold_action, hold_elapsed_ns, !open && !resize_pending);
     }
     state->overlay_vk->MarkDirty();
     {
@@ -2765,7 +2978,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     }
   }
 
-  if (dirty || perf_tick || retry) {
+  if (dirty || perf_tick || retry || holding) {
     platform::Canvas& cv = *state->overlay_canvas;
     const bool presented = state->overlay_vk->Present(cv.pixels(), cv.width(), cv.height());
     int retry_count = 0;
@@ -2956,14 +3169,53 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
 bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
   if (!state_) return false;
   const bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+  const bool released = (state == WL_KEYBOARD_KEY_STATE_RELEASED);
   const bool pressed_or_repeat = (state == 1 /*PRESSED*/ || state == 2 /*REPEAT*/);
 
+  if (keycode == kEvdevKeyLeftCtrl || keycode == kEvdevKeyRightCtrl) {
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      if (keycode == kEvdevKeyLeftCtrl) state_->ctrl_left_held = !released;
+      if (keycode == kEvdevKeyRightCtrl) state_->ctrl_right_held = !released;
+      if (released && !state_->ctrl_left_held && !state_->ctrl_right_held &&
+          state_->hold_action == HoldAction::kRestart) {
+        state_->hold_action = HoldAction::kNone;
+        state_->hold_start_ns = 0;
+        state_->overlay_dirty = true;
+        wake = state_->overlay_ok;
+      }
+    }
+    if (wake) WakeOverlay(state_);
+    return false;
+  }
+
   if (keycode == kEvdevKeyTab) {
-    bool is_ok = false;
+    bool wake = false;
+    bool consumed = false;
     if (pressed) {
       std::lock_guard<std::mutex> lock(state_->overlay_mu);
-      is_ok = state_->overlay_ok;
-      if (is_ok) {
+      const bool is_ok = state_->overlay_ok;
+      const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
+      if (ctrl) {
+        phx::Config& cfg = phx::GetConfig();
+        const phx::FlipMode next = (cfg.flip_mode == phx::FlipMode::kRotate180)
+                                       ? phx::FlipMode::kNone
+                                       : phx::FlipMode::kRotate180;
+        cfg.flip_mode = next;
+        phx::SetActiveFlipMode(next);
+        std::string why;
+        if (!phx::SaveConfig(&why)) {
+          std::fprintf(stderr, "[phx] overlay: could not save flip mode: %s\n", why.c_str());
+        }
+        std::fprintf(stderr, "[phx] hotkey Ctrl+Tab: flip_mode -> %s\n",
+                     phx::FlipModeName(next));
+        if (is_ok && state_->overlay_open) {
+          state_->overlay_dirty = true;
+          wake = true;
+        }
+        consumed = true;
+      } else if (is_ok) {
         const bool next_open = !state_->overlay_open;
         state_->overlay_open = next_open;
         state_->overlay_press_row = -1;
@@ -2973,13 +3225,56 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
         state_->overlay_pointer_captured = false;
         state_->overlay_dirty = true;
         phx::GetConfig().overlay_open = next_open;
+        wake = true;
+        consumed = true;
       }
     } else {
       std::lock_guard<std::mutex> lock(state_->overlay_mu);
-      is_ok = state_->overlay_ok;
+      consumed = state_->overlay_ok || state_->ctrl_left_held || state_->ctrl_right_held;
     }
-    if (is_ok && pressed) WakeOverlay(state_);
-    return is_ok;
+    if (wake) WakeOverlay(state_);
+    return consumed;
+  }
+
+  if (keycode == kEvdevKeyEsc) {
+    bool close_menu = false;
+    bool wake = false;
+    {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      const bool ctrl = state_->ctrl_left_held || state_->ctrl_right_held;
+      const bool is_open = state_->overlay_open;
+      if (released) {
+        state_->esc_suppressed_until_release = false;
+        if (state_->hold_action != HoldAction::kNone) {
+          state_->hold_action = HoldAction::kNone;
+          state_->hold_start_ns = 0;
+          state_->overlay_dirty = true;
+          wake = state_->overlay_ok;
+        }
+      } else if (pressed) {
+        if (ctrl) {
+          state_->esc_suppressed_until_release = false;
+          state_->hold_action = HoldAction::kRestart;
+          state_->hold_start_ns = MonoNs();
+          state_->overlay_dirty = true;
+          wake = state_->overlay_ok;
+        } else if (is_open) {
+          state_->esc_suppressed_until_release = true;
+          state_->hold_action = HoldAction::kNone;
+          state_->hold_start_ns = 0;
+          close_menu = true;
+        } else {
+          state_->esc_suppressed_until_release = false;
+          state_->hold_action = HoldAction::kQuit;
+          state_->hold_start_ns = MonoNs();
+          state_->overlay_dirty = true;
+          wake = state_->overlay_ok;
+        }
+      }
+    }
+    if (close_menu) OverlaySetOpen(false);
+    if (wake) WakeOverlay(state_);
+    return true;
   }
 
   bool is_open = false;
@@ -2990,16 +3285,7 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
     is_ok = state_->overlay_ok;
   }
 
-  if (!is_open && keycode == kEvdevKeyEsc) {
-    if (pressed) state_->closed = true;
-    return true;
-  }
   if (!is_ok || !is_open) return false;
-
-  if (keycode == kEvdevKeyEsc) {
-    if (pressed) OverlaySetOpen(false);
-    return true;
-  }
 
   const bool is_nav = (keycode == kEvdevKeyUp || keycode == kEvdevKeyDown ||
                        keycode == kEvdevKeyLeft || keycode == kEvdevKeyRight);
