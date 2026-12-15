@@ -120,6 +120,7 @@ struct WindowState {
   // Which row the current press started on, so a release can be matched against
   // it and a drag off the row cancels.  -1 when no press is outstanding.
   int overlay_press_row = -1;
+  int overlay_slider_row = -1;  // row currently being dragged on a slider, -1 when none
   int overlay_hover_row = -1;
   bool overlay_hover_close = false;
   bool overlay_press_close = false;
@@ -2055,6 +2056,9 @@ enum class RowKind {
   kBackToMain,
   kOsuMode,
   kShowAccuracy,
+  kAccuracyX,
+  kAccuracyY,
+  kAccuracyFont,
   kEscPause,
   kTildeRetry,
   kEscBack,
@@ -2079,7 +2083,10 @@ constexpr MenuRow kMainRows[] = {
 constexpr MenuRow kMoreRows[] = {
     {RowKind::kBackToMain, "‹ 返回主菜单", "RETURN · 点击或按 ← 返回"},
     {RowKind::kOsuMode, "!?osu!?", "禁用触控 · 鼠标追踪圆点 + 双键位"},
-    {RowKind::kShowAccuracy, "实时准度显示", "局内分数下方显示准度 (0.01%)"},
+    {RowKind::kShowAccuracy, "实时准度显示", "局内显示准度 (0.01%) · 可调位置与字号"},
+    {RowKind::kAccuracyX, "准度 X 位置", "右上角对齐 · 水平比例"},
+    {RowKind::kAccuracyY, "准度 Y 位置", "右上角对齐 · 垂直比例"},
+    {RowKind::kAccuracyFont, "准度字号", "720p 基准 · 随窗口等比缩放"},
     {RowKind::kEscPause, "游戏中 Esc 暂停", "点按 Esc 暂停 · 长按 1s 后显退出条"},
     {RowKind::kTildeRetry, "游戏内长按 ~ 重玩", "长按 ~ 0.75s 快捷重开当前谱面"},
     {RowKind::kEscBack, "Esc 返回上一级", "常规菜单点按 Esc 返回 (非局内/收藏品)"},
@@ -2261,6 +2268,95 @@ int OsuSubHit(const PanelLayout& l, int page, int row_index, int px, int py) {
   return 0;
 }
 
+// ---- Slider rows (accuracy position and font size) ------------------------
+
+bool IsSliderRow(RowKind kind) {
+  return kind == RowKind::kAccuracyX || kind == RowKind::kAccuracyY ||
+         kind == RowKind::kAccuracyFont;
+}
+
+struct SliderSpec {
+  int value = 0;
+  int min = 0;
+  int max = 100;
+  int step = 1;
+};
+
+SliderSpec SliderSpecFor(const phx::Config& cfg, RowKind kind) {
+  SliderSpec sp;
+  switch (kind) {
+    case RowKind::kAccuracyX:
+      sp.value = cfg.accuracy_x;
+      sp.min = 0;
+      sp.max = 1000;
+      sp.step = 10;
+      break;
+    case RowKind::kAccuracyY:
+      sp.value = cfg.accuracy_y;
+      sp.min = 0;
+      sp.max = 1000;
+      sp.step = 10;
+      break;
+    case RowKind::kAccuracyFont:
+      sp.value = cfg.accuracy_font_size;
+      sp.min = 8;
+      sp.max = 64;
+      sp.step = 1;
+      break;
+    default:
+      break;
+  }
+  return sp;
+}
+
+void SetSliderConfig(phx::Config& cfg, RowKind kind, int value) {
+  switch (kind) {
+    case RowKind::kAccuracyX: cfg.accuracy_x = value; break;
+    case RowKind::kAccuracyY: cfg.accuracy_y = value; break;
+    case RowKind::kAccuracyFont: cfg.accuracy_font_size = value; break;
+    default: break;
+  }
+}
+
+struct SliderGeom {
+  int x = 0;            // track left
+  int w = 0;            // track width
+  int cy = 0;           // track centre y
+  int track_h = 6;
+  int thumb_r = 7;
+  int hit_x0 = 0;       // generous horizontal hit band (thumb + slack)
+  int hit_x1 = 0;
+  int value_top = 0;    // top of the right-aligned numeric value
+};
+
+SliderGeom ComputeSliderGeom(const PanelLayout& l, int row_index) {
+  SliderGeom g;
+  const float s = l.s;
+  const int ry = l.rows_top + row_index * (l.row_h + l.row_gap);
+  const int right_pad = static_cast<int>(std::lround(14.0f * s));
+  g.w = std::clamp(static_cast<int>(std::lround(150.0f * s)), 84,
+                   std::max(84, l.row_w * 44 / 100));
+  g.x = l.pad + l.row_w - right_pad - g.w;
+  g.track_h = std::max(4, static_cast<int>(std::lround(6.0f * s)));
+  g.thumb_r = std::max(5, static_cast<int>(std::lround(7.0f * s)));
+  g.cy = ry + l.row_h - std::max(static_cast<int>(std::lround(16.0f * s)), g.thumb_r + 3);
+  const int slack = std::max(4, static_cast<int>(std::lround(6.0f * s)));
+  g.hit_x0 = g.x - g.thumb_r - slack;
+  g.hit_x1 = g.x + g.w + g.thumb_r + slack;
+  g.value_top = ry + std::max(2, static_cast<int>(std::lround(4.0f * s)));
+  return g;
+}
+
+int SliderValueFromPx(const SliderGeom& g, const SliderSpec& sp, int px) {
+  const float t =
+      std::clamp(static_cast<float>(px - g.x) / static_cast<float>(std::max(1, g.w)), 0.0f, 1.0f);
+  const int span = sp.max - sp.min;
+  const int step = std::max(1, sp.step);
+  const int value =
+      sp.min + static_cast<int>(std::lround(t * static_cast<float>(span) / step)) * step;
+  return std::clamp(value, sp.min, sp.max);
+}
+
 // ---- Row actions ----------------------------------------------------------
 
 [[noreturn]] void ResetGame() {
@@ -2336,6 +2432,7 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
         state->overlay_press_row = -1;
         state->overlay_hover_osu_sub = 0;
         state->overlay_press_osu_sub = 0;
+        state->overlay_slider_row = -1;
         state->osu_bind_slot = 0;
       }
       return false;
@@ -2347,6 +2444,7 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
         state->overlay_press_row = -1;
         state->overlay_hover_osu_sub = 0;
         state->overlay_press_osu_sub = 0;
+        state->overlay_slider_row = -1;
         state->osu_bind_slot = 0;
       }
       return false;
@@ -2365,6 +2463,19 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
       cfg.show_accuracy = !cfg.show_accuracy;
       if (state) state->acc_dirty = true;
       break;
+
+    case RowKind::kAccuracyX:
+    case RowKind::kAccuracyY:
+    case RowKind::kAccuracyFont: {
+      const SliderSpec sp = SliderSpecFor(cfg, row.kind);
+      const int delta = (dir >= 0 ? sp.step : -sp.step);
+      const int next = std::clamp(sp.value + delta, sp.min, sp.max);
+      if (next != sp.value) {
+        SetSliderConfig(cfg, row.kind, next);
+        if (state) state->acc_dirty = true;
+      }
+      break;
+    }
 
     case RowKind::kEscPause:
       cfg.esc_pause_in_game = !cfg.esc_pause_in_game;
@@ -2520,15 +2631,25 @@ void ClearOverlayHover(WindowState* state, bool clear_press) {
     if (state->overlay_hover_row != -1 || state->overlay_hover_close ||
         state->overlay_hover_osu_sub != 0 ||
         (clear_press && (state->overlay_press_row != -1 || state->overlay_press_close ||
-                         state->overlay_press_osu_sub != 0 || state->overlay_pointer_captured))) {
+                         state->overlay_press_osu_sub != 0 || state->overlay_pointer_captured ||
+                         state->overlay_slider_row != -1))) {
       state->overlay_hover_row = -1;
       state->overlay_hover_close = false;
       state->overlay_hover_osu_sub = 0;
       if (clear_press) {
+        const bool had_slider_drag = state->overlay_slider_row >= 0;
         state->overlay_press_row = -1;
         state->overlay_press_close = false;
         state->overlay_press_osu_sub = 0;
         state->overlay_pointer_captured = false;
+        state->overlay_slider_row = -1;
+        if (had_slider_drag) {
+          std::string why;
+          if (!phx::SaveConfig(&why)) {
+            std::fprintf(stderr, "[phx] overlay: could not save accuracy layout: %s\n",
+                         why.c_str());
+          }
+        }
       }
       state->overlay_dirty = true;
       changed = true;
@@ -2789,6 +2910,7 @@ void DrawMenuOnOverlay(WindowState* state) {
   phx::Config cfg;
   uint32_t win_w = 0, win_h = 0;
   int hover_row = -1, press_row = -1, scale = 1;
+  int slider_row = -1;
   int page = 0, more_row = 0;
   bool hover_close = false, press_close = false;
   int osu_bind_slot = 0, hover_osu_sub = 0, press_osu_sub = 0;
@@ -2802,6 +2924,7 @@ void DrawMenuOnOverlay(WindowState* state) {
     win_h = state->height;
     hover_row = state->overlay_hover_row;
     press_row = state->overlay_press_row;
+    slider_row = state->overlay_slider_row;
     page = state->overlay_page;
     more_row = state->overlay_more_row;
     hover_close = state->overlay_hover_close;
@@ -2947,6 +3070,10 @@ void DrawMenuOnOverlay(WindowState* state) {
     const char* sub_text = row.subtitle;
     Rgba sub_color = is_reset && stalled ? kWarn : kTextDim;
     int title_max_w = std::max(40, lay.row_w - right_pad - static_cast<int>(std::lround(80.0f * s)));
+    if (IsSliderRow(row.kind)) {
+      const SliderGeom sg = ComputeSliderGeom(lay, i);
+      title_max_w = std::max(40, sg.hit_x0 - text_x - static_cast<int>(std::lround(8.0f * s)));
+    }
     if (row.kind == RowKind::kOsuMode) {
       const OsuRowPills pills = ComputeOsuRowPills(lay, i);
       title_max_w = std::max(40, pills.left_edge - text_x - static_cast<int>(std::lround(8.0f * s)));
@@ -2992,7 +3119,40 @@ void DrawMenuOnOverlay(WindowState* state) {
       }
     };
     bool toggle_val = false;
-    if (is_toggle_row(row.kind, &toggle_val)) {
+    if (IsSliderRow(row.kind)) {
+      const SliderSpec sp = SliderSpecFor(cfg, row.kind);
+      const SliderGeom sg = ComputeSliderGeom(lay, i);
+      const int f_val = std::max(11, static_cast<int>(std::lround(14.0f * s)));
+      const float t = sp.max > sp.min
+                          ? static_cast<float>(sp.value - sp.min) /
+                                static_cast<float>(sp.max - sp.min)
+                          : 0.0f;
+      const float tn = std::clamp(t, 0.0f, 1.0f);
+      char val_buf[32];
+      if (row.kind == RowKind::kAccuracyFont) {
+        std::snprintf(val_buf, sizeof val_buf, "%d px", sp.value);
+      } else {
+        std::snprintf(val_buf, sizeof val_buf, "%.1f%%", static_cast<double>(sp.value) / 10.0);
+      }
+      const bool active = hovered || pressed || slider_row == i;
+      const int vw = cv.MeasureText(val_buf, f_val);
+      cv.DrawText(sg.x + sg.w - vw, sg.value_top + cv.Ascent(f_val), val_buf,
+                  active ? kTextAccent : kTextPrimary, f_val);
+      const int track_y = sg.cy - sg.track_h / 2;
+      const int track_r = std::max(1, sg.track_h / 2);
+      cv.FillRoundedRect(sg.x, track_y, sg.w, sg.track_h, track_r, kRgba(40, 52, 70, 255));
+      const int fill_w =
+          std::max(0, static_cast<int>(std::lround(static_cast<float>(sg.w) * tn)));
+      if (fill_w > 0) {
+        cv.FillRoundedRect(sg.x, track_y, fill_w, sg.track_h,
+                           std::max(1, std::min(track_r, fill_w / 2)), kRgba(34, 152, 180, 255));
+      }
+      const int thumb_cx = sg.x + static_cast<int>(std::lround(static_cast<float>(sg.w) * tn));
+      if (active) {
+        cv.FillCircle(thumb_cx, sg.cy, sg.thumb_r + 1, kRgba(56, 214, 240, 110));
+      }
+      cv.FillCircle(thumb_cx, sg.cy, sg.thumb_r, active ? kTextAccent : kTextPrimary);
+    } else if (is_toggle_row(row.kind, &toggle_val)) {
       const int sw_w = std::max(34, static_cast<int>(std::lround(48.0f * s)));
       const int sw_h = std::max(18, static_cast<int>(std::lround(26.0f * s)));
       const int sw_x = pad + lay.row_w - right_pad - sw_w;
@@ -3090,6 +3250,9 @@ void DrawMenuOnOverlay(WindowState* state) {
         case RowKind::kPerfInfo:
         case RowKind::kOsuMode:
         case RowKind::kShowAccuracy:
+        case RowKind::kAccuracyX:
+        case RowKind::kAccuracyY:
+        case RowKind::kAccuracyFont:
         case RowKind::kEscPause:
         case RowKind::kTildeRetry:
         case RowKind::kEscBack:
@@ -3387,28 +3550,23 @@ AccuracyHudLayout ComputeAccuracyHudLayout(const platform::Canvas& cv,
   const int w = cv.width();
   const int h = cv.height();
   if (w <= 0 || h <= 0 || !acc_text || !acc_text[0]) return l;
+  (void)t;
 
+  const phx::Config& cfg = phx::GetConfig();
   const float s = std::clamp(static_cast<float>(h) / 720.0f, 0.55f, 4.0f);
-  int right_x = 0;
-  int top_y = 0;
-  if (t.has_score_rect && t.score_height > 0.005f) {
-    const int score_h_px = static_cast<int>(std::lround(t.score_height * static_cast<float>(h)));
-    // Slightly smaller than the score numeral height.
-    l.font_px = std::clamp(static_cast<int>(std::lround(score_h_px * 0.66f)), 11, 64);
-    right_x = std::clamp(static_cast<int>(std::lround(t.score_right_x * static_cast<float>(w))),
-                         40, w - 4);
-    const int gap = std::max(2, static_cast<int>(std::lround(3.0f * s)));
-    top_y = std::clamp(static_cast<int>(std::lround(t.score_bottom_y * static_cast<float>(h))) + gap,
-                       4, std::max(4, h - l.font_px - 4));
-  } else {
-    l.font_px = std::clamp(static_cast<int>(std::lround(21.0f * s)), 11, 64);
-    right_x = w - std::max(14, static_cast<int>(std::lround(26.0f * s)));
-    top_y = std::max(34, static_cast<int>(std::lround(66.0f * s)));
-  }
+  l.font_px = std::clamp(static_cast<int>(std::lround(cfg.accuracy_font_size * s)), 8, 256);
+
+  // The user's X/Y are a top-right anchor: the text's right edge and top edge
+  // are placed at that proportion of the window, so the HUD stays right-aligned
+  // as its value changes width.
+  const int anchor_x =
+      std::clamp(static_cast<int>(std::lround(cfg.accuracy_x * (w / 1000.0f))), 0, w);
+  int top_y = std::clamp(static_cast<int>(std::lround(cfg.accuracy_y * (h / 1000.0f))), 0, h);
 
   const int tw = std::max(1, cv.MeasureText(acc_text, l.font_px));
   const int lh = std::max(l.font_px, cv.LineHeight(l.font_px));
-  l.text_x = std::clamp(right_x - tw, 2, std::max(2, w - tw - 2));
+  l.text_x = std::clamp(anchor_x - tw, 2, std::max(2, w - tw - 2));
+  top_y = std::clamp(top_y, 2, std::max(2, h - lh - 2));
   l.baseline_y = top_y + cv.Ascent(l.font_px);
 
   const int pad = std::max(3, static_cast<int>(std::lround(4.0f * s)));
@@ -4056,6 +4214,8 @@ void HostWindow::OverlaySetOpen(bool open) {
   {
     std::lock_guard<std::mutex> lock(state_->overlay_mu);
     state_->overlay_open = open;
+    const bool had_slider_drag = state_->overlay_slider_row >= 0;
+    state_->overlay_slider_row = -1;
     state_->overlay_press_row = -1;
     state_->overlay_press_close = false;
     state_->overlay_hover_row = -1;
@@ -4064,6 +4224,13 @@ void HostWindow::OverlaySetOpen(bool open) {
     state_->overlay_press_osu_sub = 0;
     state_->osu_bind_slot = 0;
     state_->overlay_pointer_captured = false;
+    if (had_slider_drag) {
+      std::string why;
+      if (!phx::SaveConfig(&why)) {
+        std::fprintf(stderr, "[phx] overlay: could not save accuracy layout: %s\n",
+                     why.c_str());
+      }
+    }
     state_->overlay_dirty = true;
     state_->fs_hud_cache_valid = false;
     if (!open && phx::GetConfig().osu_mode) {
@@ -4111,6 +4278,7 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       state_->overlay_press_row = -1;
       state_->overlay_press_close = false;
       state_->overlay_press_osu_sub = 0;
+      state_->overlay_slider_row = -1;
       if (state_->osu_bind_slot != 0) {
         state_->osu_bind_slot = 0;
         state_->overlay_dirty = true;
@@ -4128,15 +4296,34 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
     const bool hit_close = inside_panel && CloseButtonHit(l, px, py);
     const int row = (inside_panel && !hit_close) ? RowAt(l, row_count, px, py) : -1;
     const int osu_sub = OsuSubHit(l, page, row, px, py);
+    const MenuRow* page_rows = RowsForPage(page, nullptr);
+    const bool row_is_slider = row >= 0 && IsSliderRow(page_rows[row].kind);
+    bool slider_down_hit = false;
+    if (row_is_slider) {
+      const SliderGeom g = ComputeSliderGeom(l, row);
+      slider_down_hit = (px >= g.hit_x0 && px <= g.hit_x1);
+    }
 
     if (action == 0 /*down*/) {
       state_->overlay_pointer_captured = true;
       state_->overlay_press_close = hit_close;
-      state_->overlay_press_row = row;
+      state_->overlay_press_row = row_is_slider ? (slider_down_hit ? row : -1) : row;
       state_->overlay_press_osu_sub = osu_sub;
       state_->overlay_hover_close = hit_close;
       state_->overlay_hover_row = row;
       state_->overlay_hover_osu_sub = osu_sub;
+      state_->overlay_slider_row = -1;
+      if (slider_down_hit) {
+        state_->overlay_slider_row = row;
+        const SliderGeom g = ComputeSliderGeom(l, row);
+        phx::Config& cfg = phx::GetConfig();
+        const SliderSpec sp = SliderSpecFor(cfg, page_rows[row].kind);
+        const int v = SliderValueFromPx(g, sp, px);
+        if (v != sp.value) {
+          SetSliderConfig(cfg, page_rows[row].kind, v);
+          state_->acc_dirty = true;
+        }
+      }
       if (row >= 0) {
         if (page == 1) state_->overlay_more_row = row;
         else phx::GetConfig().overlay_row = row;
@@ -4147,14 +4334,22 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       const int pressed_row = state_->overlay_press_row;
       const bool pressed_close = state_->overlay_press_close;
       const int pressed_osu_sub = state_->overlay_press_osu_sub;
+      const bool was_slider = state_->overlay_slider_row >= 0;
       state_->overlay_press_row = -1;
       state_->overlay_press_close = false;
       state_->overlay_press_osu_sub = 0;
       state_->overlay_pointer_captured = false;
+      state_->overlay_slider_row = -1;
       state_->overlay_hover_close = hit_close;
       state_->overlay_hover_row = row;
       state_->overlay_hover_osu_sub = osu_sub;
-      if (pressed_close && hit_close) {
+      if (was_slider) {
+        std::string why;
+        if (!phx::SaveConfig(&why)) {
+          std::fprintf(stderr, "[phx] overlay: could not save accuracy layout: %s\n",
+                       why.c_str());
+        }
+      } else if (pressed_close && hit_close) {
         toggle_close = true;
       } else if (row >= 0 && row == pressed_row) {
         if (page == 1 && row == kOsuRowIndex && (osu_sub == 1 || osu_sub == 2) &&
@@ -4176,8 +4371,22 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
       state_->overlay_dirty = true;
       should_wake = true;
     } else if (action == 2 /*move*/) {
-      if (state_->overlay_hover_row != row || state_->overlay_hover_close != hit_close ||
-          state_->overlay_hover_osu_sub != osu_sub) {
+      if (state_->overlay_slider_row >= 0) {
+        const int sr = state_->overlay_slider_row;
+        if (sr >= 0 && sr < row_count && IsSliderRow(page_rows[sr].kind)) {
+          const SliderGeom g = ComputeSliderGeom(l, sr);
+          phx::Config& cfg = phx::GetConfig();
+          const SliderSpec sp = SliderSpecFor(cfg, page_rows[sr].kind);
+          const int v = SliderValueFromPx(g, sp, px);
+          if (v != sp.value) {
+            SetSliderConfig(cfg, page_rows[sr].kind, v);
+            state_->acc_dirty = true;
+            state_->overlay_dirty = true;
+            should_wake = true;
+          }
+        }
+      } else if (state_->overlay_hover_row != row || state_->overlay_hover_close != hit_close ||
+                 state_->overlay_hover_osu_sub != osu_sub) {
         state_->overlay_hover_row = row;
         state_->overlay_hover_close = hit_close;
         state_->overlay_hover_osu_sub = osu_sub;
@@ -4185,10 +4394,18 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
         should_wake = true;
       }
     } else if (action == 3 /*cancel*/) {
+      if (state_->overlay_slider_row >= 0) {
+        std::string why;
+        if (!phx::SaveConfig(&why)) {
+          std::fprintf(stderr, "[phx] overlay: could not save accuracy layout: %s\n",
+                       why.c_str());
+        }
+      }
       state_->overlay_press_row = -1;
       state_->overlay_press_close = false;
       state_->overlay_press_osu_sub = 0;
       state_->overlay_pointer_captured = false;
+      state_->overlay_slider_row = -1;
       state_->overlay_dirty = true;
       should_wake = true;
     }
@@ -4300,6 +4517,8 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
         const bool next_open = !state_->overlay_open;
         opening_menu = next_open;
         state_->overlay_open = next_open;
+        const bool had_slider_drag = state_->overlay_slider_row >= 0;
+        state_->overlay_slider_row = -1;
         state_->overlay_press_row = -1;
         state_->overlay_press_close = false;
         state_->overlay_hover_row = -1;
@@ -4308,6 +4527,13 @@ bool HostWindow::OverlayHandleKey(uint32_t keycode, uint32_t state) {
         state_->overlay_press_osu_sub = 0;
         state_->osu_bind_slot = 0;
         state_->overlay_pointer_captured = false;
+        if (had_slider_drag) {
+          std::string why;
+          if (!phx::SaveConfig(&why)) {
+            std::fprintf(stderr, "[phx] overlay: could not save accuracy layout: %s\n",
+                         why.c_str());
+          }
+        }
         state_->overlay_dirty = true;
         state_->fs_hud_cache_valid = false;
         if (!next_open && phx::GetConfig().osu_mode) {

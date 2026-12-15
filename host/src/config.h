@@ -52,6 +52,14 @@ struct Config {
   int osu_key1 = 44;  // Linux evdev KEY_Z
   int osu_key2 = 45;  // Linux evdev KEY_X
   bool show_accuracy = false;
+  // Accuracy HUD anchor: the text's top-right corner sits at
+  // (accuracy_x / 1000 of window width, accuracy_y / 1000 of window height).
+  // The anchor is the text's top-right corner so the HUD stays right-aligned
+  // as its value changes width.
+  int accuracy_x = 960;
+  int accuracy_y = 110;
+  // Logical pixels at a 720p window height; scaled with the window height.
+  int accuracy_font_size = 21;
   bool esc_pause_in_game = false;
   bool tilde_retry_in_game = false;
   bool esc_back_nav = false;

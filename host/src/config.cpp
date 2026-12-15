@@ -196,6 +196,12 @@ void LoadConfig() {
       c.osu_key2 = ParseOsuKey(val, c.osu_key2);
     } else if (key == "show_accuracy") {
       c.show_accuracy = ParseBool(val, c.show_accuracy);
+    } else if (key == "accuracy_x") {
+      c.accuracy_x = ParseInt(val, c.accuracy_x, 0, 1000);
+    } else if (key == "accuracy_y") {
+      c.accuracy_y = ParseInt(val, c.accuracy_y, 0, 1000);
+    } else if (key == "accuracy_font_size") {
+      c.accuracy_font_size = ParseInt(val, c.accuracy_font_size, 8, 64);
     } else if (key == "esc_pause_in_game") {
       c.esc_pause_in_game = ParseBool(val, c.esc_pause_in_game);
     } else if (key == "tilde_retry_in_game") {
@@ -244,6 +250,9 @@ bool SaveConfig(std::string* why) {
       << "osu_key1 = " << OsuKeyName(c.osu_key1) << "\n"
       << "osu_key2 = " << OsuKeyName(c.osu_key2) << "\n"
       << "show_accuracy = " << (c.show_accuracy ? 1 : 0) << "\n"
+      << "accuracy_x = " << c.accuracy_x << "\n"
+      << "accuracy_y = " << c.accuracy_y << "\n"
+      << "accuracy_font_size = " << c.accuracy_font_size << "\n"
       << "esc_pause_in_game = " << (c.esc_pause_in_game ? 1 : 0) << "\n"
       << "tilde_retry_in_game = " << (c.tilde_retry_in_game ? 1 : 0) << "\n"
       << "esc_back_nav = " << (c.esc_back_nav ? 1 : 0) << "\n";
