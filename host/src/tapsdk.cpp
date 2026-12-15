@@ -20,6 +20,12 @@
 //   host -> helper   P <json>                  poll for anything ready
 //   helper -> host   K <id> <json>             reply for request <id>
 //   helper -> host   Z                         nothing pending (answer to P)
+//   helper -> host   S <json>                  login state changed (unsolicited)
+//
+// The S line is how the device-code URL and user code reach the player: the
+// overlay renders them in a login card (see phx/tapsdk.h), because stderr is
+// not visible when the game was started from a launcher.  S is parsed here and
+// never forwarded to the guest -- it is host UI data, not an SDK reply.
 //
 // A request with callback=false needs no reply; the guest never registers a
 // proxy for it, so there is nothing to deliver to.  The helper may still send
@@ -30,6 +36,7 @@
 // payload.  Only ids and byte counts go to stderr.
 
 #include "phx/hostcall.h"
+#include "phx/tapsdk.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -83,6 +90,67 @@ std::vector<Pending> g_pending;
 std::vector<std::string> g_outbox;
 std::thread g_spawner;
 std::atomic<bool> g_spawning{false};
+
+// Most recent device-code login state, as reported by the helper's S lines.
+// Guarded by its own mutex rather than g_mutex: the overlay thread reads it on
+// every frame, and g_mutex is held while a request is written to the helper.
+std::mutex g_login_mutex;
+TapLoginStatus g_login;
+bool g_login_reported = false;
+
+// Reads one string field out of the flat JSON the helper emits.  The payload is
+// ours (fixed keys, no nesting, no escaped quotes in any of the values), so a
+// hand parser is safer than pulling a JSON library into this file for six
+// fields.
+bool JsonString(const std::string& json, const char* key, std::string* out) {
+  const std::string pat = std::string("\"") + key + "\":\"";
+  size_t p = json.find(pat);
+  if (p == std::string::npos) return false;
+  p += pat.size();
+  size_t e = p;
+  while (e < json.size() && json[e] != '"') {
+    if (json[e] == '\\' && e + 1 < json.size()) ++e;
+    ++e;
+  }
+  if (e >= json.size()) return false;
+  out->assign(json, p, e - p);
+  return true;
+}
+
+bool JsonInt(const std::string& json, const char* key, int64_t* out) {
+  const std::string pat = std::string("\"") + key + "\":";
+  size_t p = json.find(pat);
+  if (p == std::string::npos) return false;
+  p += pat.size();
+  char* end = nullptr;
+  const long long v = std::strtoll(json.c_str() + p, &end, 10);
+  if (end == json.c_str() + p) return false;
+  *out = static_cast<int64_t>(v);
+  return true;
+}
+
+void ApplyLoginStatus(const std::string& json) {
+  TapLoginStatus st;
+  std::string state;
+  if (!JsonString(json, "state", &state)) return;
+  if (state == "pending") st.state = TapLoginStatus::kPending;
+  else if (state == "done") st.state = TapLoginStatus::kDone;
+  else if (state == "failed") st.state = TapLoginStatus::kFailed;
+  else st.state = TapLoginStatus::kNone;
+  JsonString(json, "url", &st.url);
+  JsonString(json, "complete", &st.complete_url);
+  JsonString(json, "code", &st.code);
+  JsonString(json, "error", &st.error);
+  JsonInt(json, "lifetime", &st.lifetime_seconds);
+
+  std::lock_guard<std::mutex> lock(g_login_mutex);
+  st.seq = g_login.seq + (g_login_reported ? 1 : 0);
+  g_login = std::move(st);
+  g_login_reported = true;
+  // Deliberately no payload in the log: the code is the player's, but the log is
+  // shared with bug reports, and the state alone is what matters for diagnosis.
+  std::fprintf(stderr, "[phx] tapsdk: login state -> %s\n", state.c_str());
+}
 
 // Reads one '\n'-terminated line.  Returns false on EOF or error.  Partial
 // lines at EOF are discarded: a truncated JSON payload would be worse than no
@@ -139,6 +207,12 @@ void ReaderLoop() {
       if (payload.empty()) continue;
       std::lock_guard<std::mutex> lock(g_mutex);
       if (g_pending.size() < 256) g_pending.push_back({id, std::move(payload)});
+    } else if (line[0] == 'S') {
+      // "S <json>" -- host UI state, see ApplyLoginStatus.
+      size_t sp = line.find(' ');
+      if (sp != std::string::npos && sp + 1 < line.size()) {
+        ApplyLoginStatus(line.substr(sp + 1));
+      }
     }
     // 'Z' (nothing pending) and anything unknown are ignored on purpose: an
     // unrecognised line must never be forwarded to the guest as a reply.
@@ -348,6 +422,14 @@ void HostSdkPoll(uint64_t* x, Vec128*) {
 }
 
 }  // namespace
+
+bool TapLoginStatusGet(TapLoginStatus* out) {
+  if (!out) return false;
+  std::lock_guard<std::mutex> lock(g_login_mutex);
+  if (!g_login_reported) return false;
+  *out = g_login;
+  return true;
+}
 
 void RegisterSdkHostFns() {
   RegisterHostFn("phx.sdk.request", HostSdkRequest);

@@ -11,6 +11,12 @@ Transport (host/src/tapsdk.cpp is the other end), one line each way:
     host -> helper   P <json>                "anything ready?"
     helper -> host   K <id> <json>           reply for request <id>
     helper -> host   Z                       nothing pending (answer to P)
+    helper -> host   S <json>                login status changed
+
+S lines are unsolicited (the host does not answer them).  They carry the
+device-code login state so the host can show the URL and the code in a window
+overlay instead of only on stderr: a player who launched the game from a
+desktop launcher has no terminal to read them from.
 
 A request whose JSON has `"callback": false` has no proxy on the guest side, so
 there is nothing to deliver; those are handled and never answered.  Every
@@ -107,6 +113,12 @@ _anti_running = False
 _anti_hb_interval = 60
 
 
+# Serialises whole protocol lines.  main() is the only writer today, but the
+# login worker now broadcasts S lines too, and two unsynchronised write+flush
+# pairs can interleave into a line that parses as neither.
+_emit_lock = threading.Lock()
+
+
 def log(msg):
     """Diagnostics go to stderr; the host reads stdout for the protocol."""
     sys.stderr.write("[tapsdk] %s\n" % msg)
@@ -185,6 +197,7 @@ def start_device_flow():
             _login_state = "failed"
             _login_error = "device_code_request_failed"
         log("device code request failed: status=%s" % status)
+        broadcast_login_status()
         return False
 
     with _lock:
@@ -212,10 +225,12 @@ def start_device_flow():
             _login_state = "failed"
             _login_error = "no_device_code_in_response"
         log("device code response had no device_code; keys=%s" % sorted(data.keys()))
+        broadcast_login_status()
         return False
 
     log("device code issued; user must open %s and enter a code" % _verification_uri)
     announce_authorisation()
+    broadcast_login_status()
     # Log the response's field NAMES and the non-secret scalars only.  This is
     # what reveals a wrong request shape (a missing interval, a different token
     # endpoint) without ever writing a code or a token to stderr.
@@ -250,6 +265,7 @@ def poll_token_once():
             _login_state = "done"
             _login_error = None
         log("token acquired")
+        broadcast_login_status()
         return "done"
 
     # TapTap follows RFC 8628: authorization_pending means keep polling.  The
@@ -272,6 +288,7 @@ def poll_token_once():
         _login_error = err or ("token_status_%s" % status)
     log("token poll failed: status=%s error=%r desc=%r body_type=%s" % (
         status, err, desc, type(data).__name__))
+    broadcast_login_status()
     return "failed"
 
 
@@ -444,6 +461,45 @@ def announce_authorisation():
     sys.stderr.flush()
 
 
+def login_status_json():
+    """The device-code login state as one JSON object.
+
+    Only fields that are safe to show are included: the verification URL and the
+    short user code are what the player types, not credentials.  The device code
+    itself (the secret that buys the token) is deliberately NOT part of this.
+    """
+    with _lock:
+        state = _login_state
+        url = _verification_uri or ""
+        complete = _verification_uri_complete or ""
+        code = _user_code or ""
+        lifetime = _code_lifetime
+        error = _login_error or ""
+    return json.dumps({
+        "state": state,
+        "url": url,
+        "complete": complete,
+        "code": code,
+        "lifetime": int(lifetime) if lifetime else 0,
+        "error": error,
+    }, separators=(",", ":"))
+
+
+def broadcast_login_status():
+    """Pushes the device-code state to the host as an unsolicited S line.
+
+    stderr is not always in front of the player (launcher, headless box), and
+    the device-code flow cannot be completed without the URL and the code.  The
+    host renders the payload in its overlay login card, so this is the path that
+    makes the login actually usable.  A closed stdout means the host is gone;
+    the worker must not raise BrokenPipeError for that.
+    """
+    try:
+        emit("S", login_status_json())
+    except (BrokenPipeError, OSError):
+        pass
+
+
 def login_worker():
     """Runs the whole flow, then queues the callback replies."""
     if not start_device_flow():
@@ -467,6 +523,11 @@ def login_worker():
             return
         time.sleep(interval)
         interval = min(interval * 1.5, 10.0)
+    with _lock:
+        if _login_state == "pending":
+            _login_state = "failed"
+            _login_error = "code_expired"
+    broadcast_login_status()
     queue_login_callbacks(False)
 
 
@@ -916,9 +977,15 @@ def handle(req_id, req):
         if _login_state == "none":
             with _lock:
                 _login_state = "pending"
+                _login_error = None
             threading.Thread(target=login_worker, daemon=True).start()
+            broadcast_login_status()
         else:
             log("login already in progress (state=%s)" % _login_state)
+            # Re-announce: the player may have dismissed the card on the host
+            # side, and tapping "TapTap 登录" again in the game is the natural
+            # way to bring it back.
+            broadcast_login_status()
         return None
 
     if method == "logout":
@@ -932,6 +999,7 @@ def handle(req_id, req):
             globals()["_anti_token"] = ""
             globals()["_anti_age"] = -1
             globals()["_anti_remaining"] = 0
+        broadcast_login_status()
         return None
 
     # --- queries that need a reply ---------------------------------------
@@ -997,8 +1065,10 @@ def handle(req_id, req):
 # --------------------------------------------------------------------------
 
 def emit(kind, *parts):
-    sys.stdout.write(" ".join((kind,) + parts) + "\n")
-    sys.stdout.flush()
+    line = " ".join((kind,) + parts) + "\n"
+    with _emit_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def main():

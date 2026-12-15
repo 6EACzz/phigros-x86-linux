@@ -24,8 +24,10 @@
 #include "input.h"
 
 #include <poll.h>
+#include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <wayland-client.h>
 #include <wayland-egl-core.h>
 
@@ -33,6 +35,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <vector>
 #include <fcntl.h>
 #include <unistd.h>
 #include <chrono>
@@ -58,6 +61,11 @@
 
 #include "phx/hostcall.h"
 #include "phx/runtime.h"
+#include "phx/tapsdk.h"
+
+// posix_spawnp() needs the ambient environment; PATH is what makes "xdg-open"
+// resolution work in the browser launch below.
+extern char** environ;
 #include <EGL/egl.h>
 
 #include "presentation-time-client-protocol.h"
@@ -105,6 +113,16 @@ struct WindowState {
   // window instead of a second toplevel: the panel then moves, hides and
   // resizes with the game, and it cannot be dragged out from under it.
   wl_subcompositor* subcompositor = nullptr;
+
+  // wl_data_device_manager is how the login card puts the verification URL on
+  // the clipboard when no browser can be launched.  Optional like the rest: a
+  // compositor without it still shows the card, the copy button just does
+  // nothing.
+  wl_data_device_manager* data_device_manager = nullptr;
+  wl_data_device* data_device = nullptr;
+  // Serial of the most recent input event.  wl_data_device.set_selection needs
+  // one so the compositor can tie the request to a user action it delivered.
+  uint32_t last_input_serial = 0;
 
   // ---- TAB launcher panel --------------------------------------------------
   // All of this is optional and all of it degrades to "no panel": a machine
@@ -179,6 +197,26 @@ struct WindowState {
   int acc_prev_y = 0;
   int acc_prev_w = 0;
   int acc_prev_h = 0;
+
+  // ---- TapTap device-code login card -------------------------------------
+  //
+  // The helper's `S <json>` lines are cached in host/src/tapsdk.cpp; these are
+  // the overlay-side timers and interaction state that turn that snapshot into
+  // a card (and a transient success/failure toast).
+  uint64_t login_seen_seq = 0;        // snapshot seq the timers below were set from
+  uint64_t login_dismissed_seq = 0;   // seq the player closed the card on
+  int64_t login_expire_ns = 0;        // CLOCK_MONOTONIC ns the code expires at, 0 = unknown
+  int64_t login_notice_until_ns = 0;  // toast deadline (login finished/failed)
+  int64_t login_last_draw_ns = 0;     // 1 Hz countdown repaint bookkeeping
+  int64_t login_copied_until_ns = 0;  // "已复制" label lifetime
+  bool login_notice_ok = true;        // toast colour: success or failure
+  std::string login_notice_text;
+  int overlay_hover_login_btn = 0;  // kLoginBtn*, or -1 for the card body
+  int overlay_press_login_btn = 0;  // kLoginBtn*, -1 for the card body, 0 = none
+  int login_prev_x = 0;             // last drawn card/toast box, for partial clears
+  int login_prev_y = 0;
+  int login_prev_w = 0;
+  int login_prev_h = 0;
 
   // Dedicated host event/overlay thread so the TAB panel stays responsive and
   // can restart the game even when the guest/render thread is completely wedged.
@@ -909,6 +947,7 @@ void PointerMotion(void* data, wl_pointer*, uint32_t time, wl_fixed_t sx, wl_fix
   state->pointer_x = sx;
   state->pointer_y = sy;
   uint32_t w = 0, h = 0;
+  bool panel_open = false;
   ReadLogicalSize(state, &w, &h);
   if (w > 0 && h > 0) {
     const float nx = std::clamp(float(wl_fixed_to_double(sx)) / float(w), 0.0f, 1.0f);
@@ -925,6 +964,7 @@ void PointerMotion(void* data, wl_pointer*, uint32_t time, wl_fixed_t sx, wl_fix
       state->osu_cursor_y = ny;
       osu_on = phx::GetConfig().osu_mode;
       open = state->overlay_open;
+      panel_open = open;
       if (osu_on && !open) {
         state->osu_dirty = true;
         wake_osu = state->overlay_ok;
@@ -947,14 +987,23 @@ void PointerMotion(void* data, wl_pointer*, uint32_t time, wl_fixed_t sx, wl_fix
     return;
   }
   if (w > 0 && h > 0) {
+    // The login card is hit-tested on the same normalised coordinates as the
+    // panel; with the panel closed this only feeds its hover highlight.
+    if (state->window && !panel_open) {
+      state->window->OverlayHandlePointer(2, float(wl_fixed_to_double(sx)) / float(w),
+                                          float(wl_fixed_to_double(sy)) / float(h));
+    }
     HandleOverlayHover(state, float(wl_fixed_to_double(sx)) / float(w),
                        float(wl_fixed_to_double(sy)) / float(h));
   }
 }
 
-void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t time, uint32_t button,
+void PointerButton(void* data, wl_pointer*, uint32_t serial, uint32_t time, uint32_t button,
                    uint32_t state_value) {
   auto* state = static_cast<WindowState*>(data);
+  // Needed later if the login card copies its URL: wl_data_device.set_selection
+  // requires the serial of a recent input event.
+  if (serial != 0) state->last_input_serial = serial;
 
   uint32_t cur_w = 0, cur_h = 0;
   ReadLogicalSize(state, &cur_w, &cur_h);
@@ -994,6 +1043,11 @@ void PointerAxisStop(void*, wl_pointer*, uint32_t, uint32_t) {}
 void PointerAxisDiscrete(void*, wl_pointer*, uint32_t, int32_t) {}
 void PointerAxisValue120(void*, wl_pointer*, uint32_t, int32_t) {}
 void PointerAxisRelativeDirection(void*, wl_pointer*, uint32_t, uint32_t) {}
+
+// Defined with the login-card helpers much further down; the seat handler needs
+// the forward declaration because the registry may announce wl_seat before the
+// data-device manager (or not at all, on seats that never gain capabilities).
+void EnsureDataDevice(WindowState* state);
 
 const wl_pointer_listener kPointerListener = {
     PointerEnter, PointerLeave, PointerMotion, PointerButton, PointerAxis,
@@ -1200,6 +1254,9 @@ void KeyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t time,
                  uint32_t key, uint32_t state) {
   auto* st = static_cast<WindowState*>(data);
   if (!st || !st->window) return;
+  // Clipboard ownership requests are only honoured with a serial the compositor
+  // just delivered for an input event.
+  if (serial != 0) st->last_input_serial = serial;
   // Only the panel's own keys are consumed here.  The guest never sees the
   // keyboard -- it drives a touch UI -- so an unconsumed key is simply dropped,
   // and deliberately not forwarded as a fake touch.
@@ -1228,6 +1285,9 @@ const wl_keyboard_listener kKeyboardListener = {
 
 void SeatCapabilities(void* data, wl_seat* seat, uint32_t capabilities) {
   auto* state = static_cast<WindowState*>(data);
+  // Binding the seat can arrive after wl_data_device_manager, and the manager's
+  // own callback has nothing to attach to until a seat exists.
+  EnsureDataDevice(state);
   const bool has_pointer = capabilities & WL_SEAT_CAPABILITY_POINTER;
   if (has_pointer && !g_pointer) {
     g_pointer = wl_seat_get_pointer(seat);
@@ -1414,6 +1474,10 @@ void OutputScale(void* data, wl_output*, int32_t factor) {
 const wl_output_listener kOutputListener = {
     OutputGeometry, OutputMode, OutputDone, OutputScale, OutputName, OutputDescription};
 
+// Defined with the login card further down; forward-declared because the
+// wl_data_device_manager global may bind before or after the seat does.
+void EnsureDataDevice(WindowState* state);
+
 void RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
                     const char* interface, uint32_t version) {
   auto* state = static_cast<WindowState*>(data);
@@ -1428,6 +1492,7 @@ void RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
     state->seat = static_cast<wl_seat*>(
         wl_registry_bind(registry, name, &wl_seat_interface, version < 7 ? version : 7));
     wl_seat_add_listener(state->seat, &kSeatListener, state);
+    EnsureDataDevice(state);
   } else if (std::strcmp(interface, wp_presentation_interface.name) == 0) {
     state->presentation = static_cast<wp_presentation*>(
         wl_registry_bind(registry, name, &wp_presentation_interface, 1));
@@ -1443,6 +1508,12 @@ void RegistryGlobal(void* data, wl_registry* registry, uint32_t name,
     // without a launcher panel; it is never required to play.
     state->subcompositor = static_cast<wl_subcompositor*>(
         wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
+  } else if (std::strcmp(interface, wl_data_device_manager_interface.name) == 0) {
+    // Only the login card needs the clipboard; without this global the copy
+    // button is simply a no-op and login still works through the browser.
+    state->data_device_manager = static_cast<wl_data_device_manager*>(
+        wl_registry_bind(registry, name, &wl_data_device_manager_interface, 1));
+    EnsureDataDevice(state);
   } else if (std::strcmp(interface, wl_output_interface.name) == 0) {
     // Bind the first output only: the scale of one output is what the buffer
     // needs, and a second binding would only give us a scale we discard.
@@ -1603,7 +1674,7 @@ std::string FormatAccuracyText(const PhxGameTelemetry& t) {
   const int64_t total = static_cast<int64_t>(t.perfect) + static_cast<int64_t>(t.good) +
                         static_cast<int64_t>(t.bad) + static_cast<int64_t>(t.miss);
   const double acc =
-      total > 0 ? (100.0 * (static_cast<double>(t.perfect) + 0.5 * static_cast<double>(t.good)) /
+      total > 0 ? (100.0 * (static_cast<double>(t.perfect) + 0.65 * static_cast<double>(t.good)) /
                    static_cast<double>(total))
                 : 100.0;
   char buf[32];
@@ -1883,10 +1954,12 @@ void HostWindow::Destroy() {
     wl_touch_destroy(g_touch);
     g_touch = nullptr;
   }
+  if (state->data_device) wl_data_device_destroy(state->data_device);
   if (state->seat) wl_seat_destroy(state->seat);
   if (state->shm) wl_shm_destroy(state->shm);
   if (state->subcompositor) wl_subcompositor_destroy(state->subcompositor);
   if (state->wm_base) xdg_wm_base_destroy(state->wm_base);
+  if (state->data_device_manager) wl_data_device_manager_destroy(state->data_device_manager);
   if (state->compositor) wl_compositor_destroy(state->compositor);
   if (state->output) wl_output_destroy(state->output);
   if (state->registry) wl_registry_destroy(state->registry);
@@ -3362,6 +3435,663 @@ void DrawMenuOnOverlay(WindowState* state) {
                    "Ctrl+Tab 翻转  Esc 退出  Ctrl+Esc 重启", kTextDim, f_foot);
 }
 
+// ---------------------------------------------------------------------------
+// TapTap device-code login card
+// ---------------------------------------------------------------------------
+//
+// The game logs in through the TapTap SDK, whose helper (tools/tapsdk_helper.py)
+// runs an OAuth device-code flow: it prints a verification URL and a short code,
+// and the player types the code on that page.  Printing to stderr is useless
+// when the game is started from a launcher, which made login impossible for a
+// packaged build.  The helper now also reports the flow as `S <json>` on its
+// stdout (cached in host/src/tapsdk.cpp, contract in phx/tapsdk.h); this card is
+// where that reaches the player: the URL, the code, a countdown, and buttons
+// that open the browser or put the URL on the Wayland clipboard.
+//
+// Only drawn while the launcher panel is closed, in which case the overlay
+// surface covers the whole window and the card sits in the middle of it.  A
+// press outside the card is not consumed -- the game keeps running behind the
+// card and must keep receiving its input.
+
+constexpr int64_t kLoginCountdownTickNs = 1000000000LL;  // 1 Hz repaint for the countdown
+constexpr int64_t kLoginNoticeNs = 4000000000LL;         // success/failure toast lifetime
+constexpr int64_t kLoginCopiedNs = 2000000000LL;         // "已复制" label lifetime
+constexpr int kLoginCardBody = -1;                       // press started on the card body
+
+enum LoginCardButton : int {
+  kLoginBtnNone = 0,
+  kLoginBtnOpen = 1,
+  kLoginBtnCopy = 2,
+  kLoginBtnClose = 3,
+};
+
+// Everything drawing and hit-testing need.  Computed from the canvas size and
+// the login snapshot alone, so the render path and the input path agree on where
+// the buttons are without sharing mutable state.
+struct LoginCardLayout {
+  float s = 1.0f;
+  int card_x = 0;
+  int card_y = 0;
+  int card_w = 0;
+  int card_h = 0;
+  int pad = 0;
+  int inner_w = 0;
+  int font_title = 0;
+  int font_body = 0;
+  int font_url = 0;
+  int font_code = 0;
+  int font_note = 0;
+  int font_btn = 0;
+  int font_close = 0;
+  int lh_url = 0;
+  int title_y = 0;
+  int sub_y = 0;
+  int url_y = 0;
+  int code_label_y = 0;
+  int code_box_x = 0;
+  int code_box_y = 0;
+  int code_box_w = 0;
+  int code_box_h = 0;
+  int code_y = 0;
+  int note_y = 0;
+  int btn_open_x = 0;
+  int btn_open_y = 0;
+  int btn_open_w = 0;
+  int btn_open_h = 0;
+  int btn_copy_x = 0;
+  int btn_copy_y = 0;
+  int btn_copy_w = 0;
+  int btn_copy_h = 0;
+  int close_x = 0;
+  int close_y = 0;
+  int close_sz = 0;
+  int hint_y = 0;
+  std::vector<std::string> url_lines;
+  bool have_url = false;
+  bool have_code = false;
+};
+
+// One frame's worth of card state, resolved from the snapshot plus the per
+// window timers.
+struct LoginCardView {
+  phx::TapLoginStatus st;
+  bool reported = false;
+  bool card = false;    // the code card itself
+  bool notice = false;  // transient success/failure toast
+  bool notice_ok = true;
+  int64_t remaining_s = -1;  // seconds left on the code; -1 when not known
+  std::string notice_text;
+};
+
+struct LoginToastLayout {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  int font = 0;
+  int text_y = 0;
+};
+
+std::string TruncateUtf8(std::string s, size_t max_bytes) {
+  if (s.size() <= max_bytes) return s;
+  size_t cut = max_bytes;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) --cut;
+  s.resize(cut);
+  s += "…";
+  return s;
+}
+
+// Character-level wrap.  URLs have no word boundaries to respect, so this wraps
+// on codepoint boundaries; anything still too wide on a single line is left to
+// DrawTextEllipsis at draw time.
+std::vector<std::string> WrapUtf8Lines(const platform::Canvas& cv, const std::string& text,
+                                       int max_w, int size_px, size_t max_lines) {
+  std::vector<std::string> lines;
+  if (text.empty() || max_w <= 0 || max_lines == 0) return lines;
+  std::string cur;
+  for (size_t i = 0; i < text.size();) {
+    const unsigned char b = static_cast<unsigned char>(text[i]);
+    size_t n = 1;
+    if ((b & 0xE0u) == 0xC0u) {
+      n = 2;
+    } else if ((b & 0xF0u) == 0xE0u) {
+      n = 3;
+    } else if ((b & 0xF8u) == 0xF0u) {
+      n = 4;
+    }
+    if (i + n > text.size()) n = 1;
+    const std::string cp = text.substr(i, n);
+    i += n;
+    if (!cur.empty() && cv.MeasureText((cur + cp).c_str(), size_px) > max_w) {
+      lines.push_back(cur);
+      cur.clear();
+      if (lines.size() >= max_lines) {
+        lines.back() += "…";
+        return lines;
+      }
+    }
+    cur += cp;
+  }
+  if (!cur.empty() && lines.size() < max_lines) lines.push_back(cur);
+  return lines;
+}
+
+std::string LoginFailureText(const std::string& error) {
+  if (error == "code_expired") return "授权码已过期，请重新点击 TapTap 登录";
+  if (error.empty()) return "TapTap 登录失败，详情见终端日志";
+  return "TapTap 登录失败：" + TruncateUtf8(error, 40) + "（详情见终端日志）";
+}
+
+LoginCardLayout ComputeLoginCardLayout(const platform::Canvas& cv, const phx::TapLoginStatus& st) {
+  LoginCardLayout l;
+  const int W = cv.width();
+  const int H = cv.height();
+  if (W <= 0 || H <= 0) return l;
+
+  l.s = std::clamp(static_cast<float>(H) / 720.0f, 0.55f, 4.0f);
+  const float s = l.s;
+  const auto px = [s](float v) { return std::max(1, static_cast<int>(std::lround(v * s))); };
+
+  l.font_title = px(22.0f);
+  l.font_body = px(14.0f);
+  l.font_url = px(14.0f);
+  l.font_code = px(28.0f);
+  l.font_note = px(13.0f);
+  l.font_btn = px(15.0f);
+  l.font_close = px(20.0f);
+
+  l.pad = px(26.0f);
+  const int margin = px(24.0f);
+  l.card_w = std::min(std::max(px(320.0f), W - 2 * margin), px(660.0f));
+  l.inner_w = std::max(1, l.card_w - 2 * l.pad);
+
+  l.have_url = !st.url.empty();
+  l.have_code = !st.code.empty();
+  if (l.have_url) l.url_lines = WrapUtf8Lines(cv, st.url, l.inner_w, l.font_url, 3);
+
+  const int lh_title = cv.LineHeight(l.font_title);
+  const int lh_body = cv.LineHeight(l.font_body);
+  l.lh_url = cv.LineHeight(l.font_url);
+  const int lh_code = cv.LineHeight(l.font_code);
+  const int lh_note = cv.LineHeight(l.font_note);
+  const int lh_btn = cv.LineHeight(l.font_btn);
+
+  const int url_h = l.have_url ? static_cast<int>(l.url_lines.size()) * l.lh_url : lh_body;
+  const int code_box_h = lh_code + px(18.0f);
+  const int btn_h = std::max(px(38.0f), lh_btn + px(16.0f));
+
+  int content_h = l.pad;
+  content_h += lh_title + px(4.0f);
+  content_h += lh_body + px(16.0f);
+  content_h += url_h + px(14.0f);
+  content_h += lh_note + px(4.0f);  // "授权码" label
+  content_h += code_box_h + px(8.0f);
+  content_h += lh_note + px(18.0f);  // countdown note
+  content_h += btn_h + px(10.0f);
+  content_h += lh_note;  // hint line
+  content_h += l.pad;
+
+  l.card_h = std::min(content_h, std::max(px(180.0f), H - 2 * px(12.0f)));
+  l.card_x = (W - l.card_w) / 2;
+  l.card_y = std::max(0, (H - l.card_h) / 2);
+
+  const int x = l.card_x + l.pad;
+  int y = l.card_y + l.pad;
+  l.title_y = y + cv.Ascent(l.font_title);
+  y += lh_title + px(4.0f);
+  l.sub_y = y + cv.Ascent(l.font_body);
+  y += lh_body + px(16.0f);
+  l.url_y = y + cv.Ascent(l.have_url ? l.font_url : l.font_body);
+  y += url_h + px(14.0f);
+  l.code_label_y = y + cv.Ascent(l.font_note);
+  y += lh_note + px(4.0f);
+  l.code_box_x = x;
+  l.code_box_y = y;
+  l.code_box_w = l.inner_w;
+  l.code_box_h = code_box_h;
+  l.code_y = y + (code_box_h - lh_code) / 2 + cv.Ascent(l.font_code);
+  y += code_box_h + px(8.0f);
+  l.note_y = y + cv.Ascent(l.font_note);
+  y += lh_note + px(18.0f);
+  const int btn_gap = px(12.0f);
+  const int btn_w = std::max(1, (l.inner_w - btn_gap) / 2);
+  l.btn_open_x = x;
+  l.btn_open_y = y;
+  l.btn_open_w = btn_w;
+  l.btn_open_h = btn_h;
+  l.btn_copy_x = x + btn_w + btn_gap;
+  l.btn_copy_y = y;
+  l.btn_copy_w = btn_w;
+  l.btn_copy_h = btn_h;
+  y += btn_h + px(10.0f);
+  l.hint_y = y + cv.Ascent(l.font_note);
+
+  l.close_sz = px(28.0f);
+  l.close_x = l.card_x + l.card_w - l.pad - l.close_sz + px(6.0f);
+  l.close_y = l.card_y + px(10.0f);
+  return l;
+}
+
+void DrawLoginButton(platform::Canvas& cv, int x, int y, int w, int h, const char* label,
+                     int font_px, bool enabled, bool hovered, bool pressed, bool highlight,
+                     float s) {
+  const int radius = std::max(4, static_cast<int>(std::lround(8.0f * s)));
+  const Rgba fill = pressed ? kCardPressed : (hovered ? kCardHover : kCardIdle);
+  cv.FillRoundedRect(x, y, w, h, radius, enabled ? fill : kRgba(18, 22, 30, 200));
+  cv.StrokeRoundedRect(x, y, w, h, radius, std::max(1, static_cast<int>(std::lround(s))),
+                       highlight ? kOk
+                                 : (enabled ? (hovered ? kPanelEdge : kCardBorderIdle)
+                                            : kCardBorderIdle));
+  const Rgba text_color = !enabled ? kTextDim : (highlight ? kOk : kTextPrimary);
+  const int tw = cv.MeasureText(label, font_px);
+  const int lh = cv.LineHeight(font_px);
+  cv.DrawText(x + (w - tw) / 2, y + (h - lh) / 2 + cv.Ascent(font_px), label, text_color, font_px);
+}
+
+void DrawLoginCardOnOverlay(platform::Canvas& cv, const LoginCardLayout& l, const LoginCardView& v,
+                            bool copied, int hover_btn, int press_btn) {
+  if (l.card_w <= 0 || l.card_h <= 0) return;
+  const float s = l.s;
+  const int radius = std::max(6, static_cast<int>(std::lround(14.0f * s)));
+  const int edge = std::max(1, static_cast<int>(std::lround(s)));
+
+  // A dark plate with a soft edge: enough contrast to read while the game moves
+  // behind it, without the full-screen dim a modal would use.
+  cv.FillRoundedRect(l.card_x - static_cast<int>(std::lround(3.0f * s)),
+                     l.card_y - static_cast<int>(std::lround(3.0f * s)),
+                     l.card_w + static_cast<int>(std::lround(6.0f * s)),
+                     l.card_h + static_cast<int>(std::lround(6.0f * s)), radius + 2,
+                     kRgba(4, 6, 10, 200));
+  cv.FillRoundedRect(l.card_x, l.card_y, l.card_w, l.card_h, radius, kRgba(10, 14, 22, 248));
+  cv.StrokeRoundedRect(l.card_x, l.card_y, l.card_w, l.card_h, radius, edge, kPanelEdgeSoft);
+  cv.FillRect(l.card_x + radius, l.card_y + edge + 1, l.card_w - 2 * radius, edge,
+              kRgba(56, 214, 240, 90));
+
+  const int x = l.card_x + l.pad;
+  cv.DrawText(x, l.title_y, "TapTap 登录", kTextPrimary, l.font_title);
+  DrawTextEllipsis(cv, x, l.sub_y, l.inner_w,
+                   l.have_url ? "在浏览器中打开以下链接，输入授权码即可完成登录"
+                              : "正在向 TapTap 申请授权码…",
+                   kTextDim, l.font_body);
+
+  if (l.have_url) {
+    int uy = l.url_y;
+    for (const std::string& line : l.url_lines) {
+      DrawTextEllipsis(cv, x, uy, l.inner_w, line.c_str(), kTextAccent, l.font_url);
+      uy += l.lh_url;
+    }
+  } else {
+    DrawTextEllipsis(cv, x, l.url_y, l.inner_w, "（授权码就绪后这里显示验证链接）", kTextDim,
+                     l.font_body);
+  }
+
+  cv.DrawText(x, l.code_label_y, "授权码", kTextDim, l.font_note);
+  const int box_radius = std::max(4, static_cast<int>(std::lround(8.0f * s)));
+  cv.FillRoundedRect(l.code_box_x, l.code_box_y, l.code_box_w, l.code_box_h, box_radius,
+                     kRgba(16, 22, 32, 235));
+  cv.StrokeRoundedRect(l.code_box_x, l.code_box_y, l.code_box_w, l.code_box_h, box_radius, edge,
+                       kCardBorderIdle);
+  if (l.have_code) {
+    const int tw = cv.MeasureText(v.st.code.c_str(), l.font_code);
+    cv.DrawText(l.code_box_x + (l.code_box_w - tw) / 2, l.code_y, v.st.code.c_str(), kTextPrimary,
+                l.font_code);
+  } else {
+    const char* waiting = "……";
+    const int tw = cv.MeasureText(waiting, l.font_code);
+    cv.DrawText(l.code_box_x + (l.code_box_w - tw) / 2, l.code_y, waiting, kTextDim, l.font_code);
+  }
+
+  std::string note;
+  if (v.remaining_s > 0) {
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "授权码约 %lld 秒后失效",
+                  static_cast<long long>(v.remaining_s));
+    note = buf;
+  } else if (v.remaining_s == 0) {
+    note = "授权码可能已失效，请关闭后重新点击 TapTap 登录";
+  } else {
+    note = "授权码由 TapTap 服务器签发，只在本次登录有效";
+  }
+  DrawTextEllipsis(cv, x, l.note_y, l.inner_w, note.c_str(),
+                   v.remaining_s == 0 ? kWarn : kTextDim, l.font_note);
+
+  DrawLoginButton(cv, l.btn_open_x, l.btn_open_y, l.btn_open_w, l.btn_open_h,
+                  l.have_url ? "打开浏览器" : "获取中…", l.font_btn, l.have_url,
+                  hover_btn == kLoginBtnOpen, press_btn == kLoginBtnOpen, false, s);
+  DrawLoginButton(cv, l.btn_copy_x, l.btn_copy_y, l.btn_copy_w, l.btn_copy_h,
+                  copied ? "已复制" : "复制链接", l.font_btn, l.have_url,
+                  hover_btn == kLoginBtnCopy, press_btn == kLoginBtnCopy, copied, s);
+
+  DrawTextEllipsis(cv, x, l.hint_y, l.inner_w,
+                   "没有可用的浏览器时，点「复制链接」粘贴到手机或其他设备打开", kTextDim,
+                   l.font_note);
+
+  // Close button: a small rounded tile with a multiplication sign.
+  const bool close_hover = hover_btn == kLoginBtnClose;
+  const bool close_press = press_btn == kLoginBtnClose;
+  cv.FillRoundedRect(l.close_x, l.close_y, l.close_sz, l.close_sz,
+                     std::max(3, static_cast<int>(std::lround(6.0f * s))),
+                     close_press ? kCardPressed : (close_hover ? kCardHover : kCardIdle));
+  const int glyph_w = cv.MeasureText("×", l.font_close);
+  const int glyph_lh = cv.LineHeight(l.font_close);
+  cv.DrawText(l.close_x + (l.close_sz - glyph_w) / 2,
+              l.close_y + (l.close_sz - glyph_lh) / 2 + cv.Ascent(l.font_close), "×",
+              close_hover ? kTextPrimary : kTextDim, l.font_close);
+}
+
+LoginToastLayout DrawLoginToastOnOverlay(platform::Canvas& cv, const std::string& text, bool ok,
+                                         float s) {
+  LoginToastLayout t;
+  const int W = cv.width();
+  if (W <= 0 || text.empty()) return t;
+  t.font = std::max(12, static_cast<int>(std::lround(15.0f * s)));
+  const int pad_x = std::max(12, static_cast<int>(std::lround(18.0f * s)));
+  const int pad_y = std::max(7, static_cast<int>(std::lround(9.0f * s)));
+  const int lh = cv.LineHeight(t.font);
+  const int outer = std::max(12, static_cast<int>(std::lround(24.0f * s)));
+  const int max_w = std::max(120, W - 2 * outer);
+  const int tw = std::min(max_w - 2 * pad_x, cv.MeasureText(text.c_str(), t.font));
+  t.w = tw + 2 * pad_x;
+  t.h = lh + 2 * pad_y;
+  t.x = (W - t.w) / 2;
+  t.y = std::max(0, static_cast<int>(std::lround(16.0f * s)));
+  t.text_y = t.y + pad_y + cv.Ascent(t.font);
+  const int radius = std::max(6, static_cast<int>(std::lround(10.0f * s)));
+  cv.FillRoundedRect(t.x, t.y, t.w, t.h, radius, kRgba(10, 14, 22, 240));
+  cv.StrokeRoundedRect(t.x, t.y, t.w, t.h, radius, std::max(1, static_cast<int>(std::lround(s))),
+                       ok ? kOk : kDanger);
+  DrawTextEllipsis(cv, t.x + pad_x, t.text_y, t.w - 2 * pad_x, text.c_str(),
+                   ok ? kTextPrimary : kDanger, t.font);
+  return t;
+}
+
+// True when the card for this snapshot should be on screen.  The pump uses this
+// to decide visibility, the input path to decide who owns a press; both must
+// agree, which is why it lives here instead of in either.
+bool LoginCardShowing(const WindowState* state, const phx::TapLoginStatus& st, bool reported) {
+  if (!state || !reported) return false;
+  if (state->overlay_open || state->resize_pending) return false;
+  return st.state == phx::TapLoginStatus::kPending && st.seq != state->login_dismissed_seq;
+}
+
+// Folds a new snapshot into the per-window timers.  Called with overlay_mu held
+// from the pump thread; *wake is set when the change needs a repaint.
+void RefreshLoginViewLocked(WindowState* state, const phx::TapLoginStatus& st, bool reported,
+                            int64_t now, LoginCardView* out, bool* wake) {
+  constexpr int64_t kSecondNs = 1000000000LL;
+  out->st = st;
+  out->reported = reported;
+  if (reported && st.seq != state->login_seen_seq) {
+    state->login_seen_seq = st.seq;
+    switch (st.state) {
+      case phx::TapLoginStatus::kPending:
+        state->login_expire_ns =
+            st.lifetime_seconds > 0 ? now + st.lifetime_seconds * kSecondNs : 0;
+        state->login_notice_until_ns = 0;
+        state->login_notice_text.clear();
+        break;
+      case phx::TapLoginStatus::kDone:
+        state->login_expire_ns = 0;
+        state->login_notice_text = "登录成功，正在同步 TapTap 账号";
+        state->login_notice_ok = true;
+        state->login_notice_until_ns = now + kLoginNoticeNs;
+        break;
+      case phx::TapLoginStatus::kFailed:
+        state->login_expire_ns = 0;
+        state->login_notice_text = LoginFailureText(st.error);
+        state->login_notice_ok = false;
+        state->login_notice_until_ns = now + kLoginNoticeNs;
+        break;
+      default:
+        state->login_expire_ns = 0;
+        state->login_notice_until_ns = 0;
+        state->login_notice_text.clear();
+        break;
+    }
+    state->overlay_dirty = true;
+    if (wake) *wake = true;
+  }
+
+  out->card = LoginCardShowing(state, st, reported);
+  out->notice = state->login_notice_until_ns > now && !state->login_notice_text.empty();
+  out->notice_ok = state->login_notice_ok;
+  out->notice_text = state->login_notice_text;
+  if (!out->card) {
+    out->remaining_s = -1;
+  } else if (state->login_expire_ns <= 0) {
+    out->remaining_s = -1;
+  } else if (state->login_expire_ns > now) {
+    out->remaining_s = (state->login_expire_ns - now + kSecondNs - 1) / kSecondNs;
+  } else {
+    out->remaining_s = 0;
+  }
+}
+
+// ---- Wayland clipboard ----------------------------------------------------
+//
+// The card's "复制链接" button needs wl_data_device + a wl_data_source.  Each
+// copy creates a fresh source and none is ever destroyed: the compositor sends
+// send()/cancelled() events whenever the receiving client asks, which can be
+// long after the button was pressed, and destroying the proxy first would
+// dispatch into freed memory (wl-copy leaks its sources for the same reason).
+struct ClipboardSource {
+  std::string text;
+};
+
+void ClipboardSourceTarget(void*, wl_data_source*, const char*) {}
+
+void ClipboardSourceSend(void* data, wl_data_source*, const char* mime_type, int32_t fd) {
+  auto* src = static_cast<ClipboardSource*>(data);
+  if (fd < 0) return;
+  if (!src || !mime_type) {
+    ::close(fd);
+    return;
+  }
+  const std::string mime(mime_type);
+  const bool text_mime = mime == "text/plain;charset=utf-8" || mime == "text/plain" ||
+                         mime == "UTF8_STRING";
+  if (text_mime) {
+    const char* p = src->text.data();
+    size_t left = src->text.size();
+    while (left > 0) {
+      const ssize_t n = ::write(fd, p, left);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      p += n;
+      left -= static_cast<size_t>(n);
+    }
+  }
+  ::close(fd);
+}
+
+void ClipboardSourceCancelled(void*, wl_data_source*) {}
+void ClipboardSourceDndDrop(void*, wl_data_source*) {}
+void ClipboardSourceDndFinished(void*, wl_data_source*) {}
+void ClipboardSourceAction(void*, wl_data_source*, uint32_t) {}
+
+const wl_data_source_listener kClipboardSourceListener = {
+    ClipboardSourceTarget,    ClipboardSourceSend,       ClipboardSourceCancelled,
+    ClipboardSourceDndDrop,   ClipboardSourceDndFinished, ClipboardSourceAction};
+
+// The host never reads the clipboard (the guest's Android layer owns that), but
+// the data_device object is required for set_selection to be legal, so it needs
+// a listener.  Offers are dropped without reading them.
+void DataDeviceDataOffer(void*, wl_data_device*, wl_data_offer* offer) { (void)offer; }
+void DataDeviceEnter(void*, wl_data_device*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t,
+                     wl_data_offer* offer) {
+  (void)offer;
+}
+void DataDeviceLeave(void*, wl_data_device*) {}
+void DataDeviceMotion(void*, wl_data_device*, uint32_t, wl_fixed_t, wl_fixed_t) {}
+void DataDeviceDrop(void*, wl_data_device*) {}
+void DataDeviceSelection(void*, wl_data_device*, wl_data_offer* offer) { (void)offer; }
+
+const wl_data_device_listener kDataDeviceListener = {
+    DataDeviceDataOffer, DataDeviceEnter, DataDeviceLeave,
+    DataDeviceMotion,    DataDeviceDrop,  DataDeviceSelection};
+
+void EnsureDataDevice(WindowState* state) {
+  if (!state || state->data_device || !state->seat || !state->data_device_manager) return;
+  state->data_device =
+      wl_data_device_manager_get_data_device(state->data_device_manager, state->seat);
+  if (state->data_device) {
+    wl_data_device_add_listener(state->data_device, &kDataDeviceListener, state);
+  }
+}
+
+void SetClipboardText(WindowState* state, const std::string& text) {
+  if (!state || !state->display || !state->data_device || !state->data_device_manager) return;
+  if (text.empty()) return;
+  auto* src = new ClipboardSource();
+  src->text = text;
+  wl_data_source* source = wl_data_device_manager_create_data_source(state->data_device_manager);
+  if (!source) {
+    delete src;
+    return;
+  }
+  wl_data_source_add_listener(source, &kClipboardSourceListener, src);
+  wl_data_source_offer(source, "text/plain;charset=utf-8");
+  wl_data_source_offer(source, "text/plain");
+  wl_data_source_offer(source, "UTF8_STRING");
+  wl_data_device_set_selection(state->data_device, source, state->last_input_serial);
+  wl_display_flush(state->display);
+  std::fprintf(stderr, "[phx] overlay: login URL copied to the clipboard\n");
+}
+
+// ---- Browser launch -------------------------------------------------------
+//
+// posix_spawnp() rather than system(): the URL is attacker-adjacent data from
+// the TapTap server, and shell quoting is exactly the kind of thing that gets
+// this wrong.  The child is reaped on a detached thread so a browser that stays
+// up does not leave a zombie.
+bool SpawnFirstAvailable(const std::vector<std::vector<std::string>>& candidates) {
+  for (const std::vector<std::string>& candidate : candidates) {
+    if (candidate.empty()) continue;
+    std::vector<std::string> argv = candidate;
+    std::vector<char*> raw;
+    raw.reserve(argv.size() + 1);
+    for (std::string& a : argv) raw.push_back(const_cast<char*>(a.c_str()));
+    raw.push_back(nullptr);
+    pid_t pid = -1;
+    const int rc = ::posix_spawnp(&pid, raw[0], nullptr, nullptr, raw.data(), environ);
+    if (rc == 0 && pid > 0) {
+      std::thread([pid] {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+      }).detach();
+      return true;
+    }
+  }
+  return false;
+}
+
+void OpenLoginUrlInBrowser(const std::string& url) {
+  if (url.empty()) return;
+  const std::vector<std::vector<std::string>> candidates = {
+      {"xdg-open", url}, {"gio", "open", url}, {"sensible-browser", url}};
+  if (SpawnFirstAvailable(candidates)) {
+    std::fprintf(stderr, "[phx] overlay: opened the login URL in a browser\n");
+  } else {
+    std::fprintf(stderr, "[phx] overlay: no browser launcher found; copy the URL manually: %s\n",
+                 url.c_str());
+  }
+}
+
+// Hit-testing for the card.  Called with overlay_mu held.  Returns true when the
+// event belongs to the card (and must not reach the game); *open_url / *copy_url
+// / *dismiss ask the caller to perform the action outside the lock, because
+// launching a browser or flushing the Wayland connection is not something to do
+// while holding the overlay mutex.
+bool LoginCardPointerLocked(WindowState* state, const phx::TapLoginStatus& st, bool reported,
+                            int32_t action, float norm_x, float norm_y, bool* open_url,
+                            bool* copy_url, bool* dismiss, bool* wake) {
+  *open_url = false;
+  *copy_url = false;
+  *dismiss = false;
+  *wake = false;
+  if (!LoginCardShowing(state, st, reported)) return false;
+  if (!state->overlay_canvas || state->width == 0 || state->height == 0) return false;
+  const int scale = state->scale > 0 ? state->scale : 1;
+  platform::Canvas& cv = *state->overlay_canvas;
+  // The normalised pointer coordinates map onto the overlay surface, so the card
+  // is only hit-testable once the surface really covers the whole window.
+  if (cv.width() != static_cast<int>(state->width) * scale ||
+      cv.height() != static_cast<int>(state->height) * scale) {
+    return false;
+  }
+
+  const LoginCardLayout l = ComputeLoginCardLayout(cv, st);
+  const int px = static_cast<int>(std::lround(norm_x * static_cast<float>(state->width) * scale));
+  const int py = static_cast<int>(std::lround(norm_y * static_cast<float>(state->height) * scale));
+  const bool inside = px >= l.card_x && px < l.card_x + l.card_w && py >= l.card_y &&
+                      py < l.card_y + l.card_h;
+  const auto in_rect = [px, py](int rx, int ry, int rw, int rh) {
+    return rw > 0 && rh > 0 && px >= rx && px < rx + rw && py >= ry && py < ry + rh;
+  };
+  int btn = kLoginBtnNone;
+  if (inside) {
+    if (in_rect(l.btn_open_x, l.btn_open_y, l.btn_open_w, l.btn_open_h)) {
+      btn = kLoginBtnOpen;
+    } else if (in_rect(l.btn_copy_x, l.btn_copy_y, l.btn_copy_w, l.btn_copy_h)) {
+      btn = kLoginBtnCopy;
+    } else if (in_rect(l.close_x, l.close_y, l.close_sz, l.close_sz)) {
+      btn = kLoginBtnClose;
+    }
+  }
+  const int hit = inside ? (btn != kLoginBtnNone ? btn : kLoginCardBody) : 0;
+
+  // Action codes match the platform's PhxInputEvent (Android MotionEvent):
+  // 0 = down, 1 = up, 2 = move, 3 = cancel.
+  bool consumed = false;
+  if (action == 2) {  // move / hover
+    const int hover = inside ? btn : 0;
+    if (state->overlay_hover_login_btn != hover) {
+      state->overlay_hover_login_btn = hover;
+      state->overlay_dirty = true;
+      *wake = true;
+    }
+    consumed = inside;
+  } else if (action == 0) {  // down
+    if (hit != 0) {
+      state->overlay_press_login_btn = hit;
+      state->overlay_hover_login_btn = btn;
+      state->overlay_dirty = true;
+      *wake = true;
+      consumed = true;
+    }
+  } else if (action == 1) {  // up
+    const int pressed = state->overlay_press_login_btn;
+    state->overlay_press_login_btn = 0;
+    state->overlay_hover_login_btn = inside ? btn : 0;
+    state->overlay_dirty = true;
+    if (pressed != 0) {
+      // The press belonged to the card, so the release does too -- even when the
+      // pointer has wandered off it, or the card is dismissed by an outside click.
+      *wake = true;
+      if (pressed == kLoginBtnClose && hit == kLoginBtnClose) {
+        *dismiss = true;
+        state->login_dismissed_seq = st.seq;
+      } else if (pressed == kLoginBtnCopy && hit == kLoginBtnCopy) {
+        *copy_url = true;
+      } else if (pressed == kLoginBtnOpen && hit == kLoginBtnOpen) {
+        *open_url = true;
+      }
+      consumed = true;
+    }
+  } else if (action == 3) {  // cancel
+    if (state->overlay_press_login_btn != 0) {
+      state->overlay_press_login_btn = 0;
+      state->overlay_dirty = true;
+      *wake = true;
+      consumed = true;
+    }
+  }
+  return consumed;
+}
+
 constexpr int64_t kHoldDurationNs = 3000000000LL;       // 3.0 seconds
 constexpr int64_t kHoldShowDelayNs = 1000000000LL;      // 1.0s delay before showing quit/restart HUD
 constexpr int64_t kRetryHoldDurationNs = 750000000LL;   // 0.75s hold for ~ retry in Level
@@ -3701,6 +4431,15 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   int64_t last_perf_ns = 0;
   int64_t last_hud_ns = 0;
   int64_t last_osu_ns = 0;
+  int64_t last_login_ns = 0;
+  // TapTap login card.  The snapshot is taken before overlay_mu on purpose:
+  // phx::TapLoginStatusGet has its own mutex and neither lock may be held while
+  // taking the other.
+  phx::TapLoginStatus login_st;
+  const bool login_reported = phx::TapLoginStatusGet(&login_st);
+  LoginCardView login_view;
+  bool login_visible = false;
+  bool login_wake = false;
   {
     std::lock_guard<std::mutex> lock(state->overlay_mu);
     open = state->overlay_open;
@@ -3725,6 +4464,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     last_perf_ns = state->overlay_last_perf_ns;
     last_hud_ns = state->last_hud_draw_ns;
     last_osu_ns = state->last_osu_draw_ns;
+    last_login_ns = state->login_last_draw_ns;
     hold_action = state->hold_action;
     quit_deadline_ns = state->quit_deadline_ns;
     closed = state->closed;
@@ -3752,6 +4492,8 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
         dirty = true;
       }
     }
+    RefreshLoginViewLocked(state, login_st, login_reported, now, &login_view, &login_wake);
+    login_visible = !open && !resize_pending && (login_view.card || login_view.notice);
     const bool exiting_quit = closed && quit_deadline_ns != 0;
     const bool hold_visible =
         (hold_action != HoldAction::kNone &&
@@ -3763,7 +4505,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     if (resize_pending) {
       want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
       want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
-    } else if (hold_visible || want_osu_fs || want_acc_fs) {
+    } else if (hold_visible || want_osu_fs || want_acc_fs || login_visible) {
       want_w = state->width;
       want_h = state->height;
     } else {
@@ -3771,6 +4513,8 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       want_h = state->height;
     }
   }
+
+  if (login_wake) WakeOverlay(state);
 
   const bool exiting_quit = closed && quit_deadline_ns != 0;
   if (exiting_quit && now >= quit_deadline_ns) {
@@ -3821,7 +4565,8 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   if (!state->overlay_ok || !state->overlay_vk || !state->overlay_canvas) return;
 
   const bool should_be_visible =
-      open || resize_pending || show_hold_hud || show_osu_cursor || show_acc_hud;
+      open || resize_pending || show_hold_hud || show_osu_cursor || show_acc_hud ||
+      login_visible;
   if (!should_be_visible) {
     if (state->overlay_vk->visible()) {
       state->overlay_vk->SetVisible(false);
@@ -3837,6 +4582,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
     state->hud_prev_w = state->hud_prev_h = 0;
     state->osu_prev_w = state->osu_prev_h = 0;
     state->acc_prev_w = state->acc_prev_h = 0;
+    state->login_prev_w = state->login_prev_h = 0;
+    state->login_last_draw_ns = 0;
+    state->overlay_hover_login_btn = 0;
+    state->overlay_press_login_btn = 0;
     return;
   }
 
@@ -3948,19 +4697,36 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   }
 
   const bool fs_hud_mode =
-      !open && !resize_pending && (show_hold_hud || show_osu_cursor || show_acc_hud);
+      !open && !resize_pending &&
+      (show_hold_hud || show_osu_cursor || show_acc_hud || login_visible);
   const std::string acc_text = show_acc_hud ? FormatAccuracyText(telemetry) : std::string();
   const bool acc_changed =
       show_acc_hud &&
       (acc_dirty || state->acc_last_text != acc_text ||
        (!open && (!state->fs_hud_cache_valid || state->acc_prev_w == 0)));
+  const bool login_changed = login_visible != (state->login_prev_w > 0);
   const bool vis_mismatch =
       fs_hud_mode &&
       ((show_hold_hud != (state->hud_prev_w > 0)) ||
        (show_osu_cursor != (state->osu_prev_w > 0)) ||
-       (show_acc_hud != (state->acc_prev_w > 0)));
+       (show_acc_hud != (state->acc_prev_w > 0)) || login_changed);
 
-  const bool should_draw = dirty || perf_tick || hud_tick || osu_tick || acc_changed || vis_mismatch;
+  // A live device code expires in tens of seconds and the card shows a
+  // countdown, so repaint once a second while it is up.
+  bool login_tick = false;
+  if (login_visible && login_view.card) {
+    const int64_t elapsed = now - last_login_ns;
+    if (last_login_ns == 0 || elapsed >= kLoginCountdownTickNs - 1000000LL) {
+      login_tick = true;
+    }
+    *want_periodic_tick = true;
+    const int64_t target = (last_login_ns == 0) ? now + kLoginCountdownTickNs
+                                                : last_login_ns + kLoginCountdownTickNs;
+    next_target_ns = (next_target_ns == 0) ? target : std::min(next_target_ns, target);
+  }
+
+  const bool should_draw =
+      dirty || perf_tick || hud_tick || osu_tick || acc_changed || vis_mismatch || login_tick;
   if (should_draw) {
     if (fs_hud_mode) {
       platform::Canvas& cv = *state->overlay_canvas;
@@ -3978,6 +4744,10 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       int hpx = 0, hpy = 0, hpw = 0, hph = 0;
       int opx = 0, opy = 0, opw = 0, oph = 0;
       int apx = 0, apy = 0, apw = 0, aph = 0;
+      int lpx = 0, lpy = 0, lpw = 0, lph = 0;
+      int hover_login_btn = 0;
+      int press_login_btn = 0;
+      bool copied_recently = false;
       {
         std::lock_guard<std::mutex> lock(state->overlay_mu);
         can_partial = state->fs_hud_cache_valid &&
@@ -3989,6 +4759,11 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
         opw = state->osu_prev_w; oph = state->osu_prev_h;
         apx = state->acc_prev_x; apy = state->acc_prev_y;
         apw = state->acc_prev_w; aph = state->acc_prev_h;
+        lpx = state->login_prev_x; lpy = state->login_prev_y;
+        lpw = state->login_prev_w; lph = state->login_prev_h;
+        hover_login_btn = state->overlay_hover_login_btn;
+        press_login_btn = state->overlay_press_login_btn;
+        copied_recently = state->login_copied_until_ns > now;
       }
 
       int ux0 = cv.width(), uy0 = cv.height(), ux1 = 0, uy1 = 0;
@@ -4004,6 +4779,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
         if (hpw > 0 && hph > 0) { cv.ClearRect(hpx, hpy, hpw, hph); accum_dirty(hpx, hpy, hpw, hph); }
         if (opw > 0 && oph > 0) { cv.ClearRect(opx, opy, opw, oph); accum_dirty(opx, opy, opw, oph); }
         if (apw > 0 && aph > 0) { cv.ClearRect(apx, apy, apw, aph); accum_dirty(apx, apy, apw, aph); }
+        if (lpw > 0 && lph > 0) { cv.ClearRect(lpx, lpy, lpw, lph); accum_dirty(lpx, lpy, lpw, lph); }
       } else {
         cv.Clear(kRgba(0, 0, 0, 0));
       }
@@ -4019,6 +4795,51 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       if (show_hold_hud) {
         DrawHoldHudOnOverlay(state, hud_act, hud_el, false, &hlay);
         accum_dirty(hlay.bound_x, hlay.bound_y, hlay.bound_w, hlay.bound_h);
+      }
+
+      // The login card and its toast are drawn last so they sit above the HUDs.
+      // They are mutually exclusive (a finished login replaces the card), so one
+      // box is enough to remember what has to be cleared next frame.
+      int login_box_x = 0, login_box_y = 0, login_box_w = 0, login_box_h = 0;
+      auto include_login_box = [&](int x, int y, int rw, int rh) {
+        if (rw <= 0 || rh <= 0) return;
+        const int x0 = std::max(0, x);
+        const int y0 = std::max(0, y);
+        const int x1 = std::min(cv.width(), x + rw);
+        const int y1 = std::min(cv.height(), y + rh);
+        if (login_box_w == 0) {
+          login_box_x = x0;
+          login_box_y = y0;
+          login_box_w = x1 - x0;
+          login_box_h = y1 - y0;
+        } else {
+          const int ux = std::min(login_box_x, x0);
+          const int uy = std::min(login_box_y, y0);
+          login_box_w = std::max(login_box_x + login_box_w, x1) - ux;
+          login_box_h = std::max(login_box_y + login_box_h, y1) - uy;
+          login_box_x = ux;
+          login_box_y = uy;
+        }
+      };
+      LoginCardLayout login_layout;
+      if (login_visible && login_view.card) {
+        login_layout = ComputeLoginCardLayout(cv, login_view.st);
+        DrawLoginCardOnOverlay(cv, login_layout, login_view, copied_recently, hover_login_btn,
+                               press_login_btn);
+        const int sh = std::max(2, static_cast<int>(std::lround(6.0f * login_layout.s)));
+        include_login_box(login_layout.card_x - sh, login_layout.card_y - sh,
+                          login_layout.card_w + 2 * sh, login_layout.card_h + 2 * sh);
+        accum_dirty(login_box_x, login_box_y, login_box_w, login_box_h);
+      }
+      if (login_visible && login_view.notice) {
+        const float login_s =
+            login_layout.s > 0.0f
+                ? login_layout.s
+                : std::clamp(static_cast<float>(cv.height()) / 720.0f, 0.55f, 4.0f);
+        const LoginToastLayout toast =
+            DrawLoginToastOnOverlay(cv, login_view.notice_text, login_view.notice_ok, login_s);
+        include_login_box(toast.x, toast.y, toast.w, toast.h);
+        accum_dirty(login_box_x, login_box_y, login_box_w, login_box_h);
       }
 
       if (can_partial && ux1 > ux0 && uy1 > uy0) {
@@ -4039,6 +4860,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       if (show_acc_hud) accum_content(alay.bound_x, alay.bound_y, alay.bound_w, alay.bound_h);
       if (show_osu_cursor) accum_content(clay.bound_x, clay.bound_y, clay.bound_w, clay.bound_h);
       if (show_hold_hud) accum_content(hlay.bound_x, hlay.bound_y, hlay.bound_w, hlay.bound_h);
+      if (login_box_w > 0) accum_content(login_box_x, login_box_y, login_box_w, login_box_h);
       if (cx1 > cx0 && cy1 > cy0) {
         state->overlay_vk->SetContentRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
       } else {
@@ -4067,6 +4889,16 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       state->acc_prev_y = show_acc_hud ? alay.bound_y : 0;
       state->acc_prev_w = show_acc_hud ? alay.bound_w : 0;
       state->acc_prev_h = show_acc_hud ? alay.bound_h : 0;
+      state->login_prev_x = login_box_w > 0 ? login_box_x : 0;
+      state->login_prev_y = login_box_h > 0 ? login_box_y : 0;
+      state->login_prev_w = login_box_w;
+      state->login_prev_h = login_box_h;
+      if (login_box_w > 0) {
+        state->login_last_draw_ns =
+            (last_login_ns == 0 || (now - last_login_ns) >= 2 * kLoginCountdownTickNs)
+                ? now
+                : (last_login_ns + kLoginCountdownTickNs);
+      }
       state->acc_last_text = acc_text;
       state->acc_dirty = false;
       state->osu_dirty = false;
@@ -4274,6 +5106,39 @@ bool HostWindow::OverlayHandlePointer(int32_t action, float norm_x, float norm_y
   bool toggle_close = false;
   bool osu_turned_on = false;
   bool osu_turned_off = false;
+
+  // ---- TapTap login card -------------------------------------------------
+  // The card lives on the full-window surface that only exists while the
+  // launcher panel is closed; when the panel is open, the block below owns the
+  // pointer.  Anywhere outside the card falls through untouched, so the game
+  // keeps receiving its input while the card is up.
+  {
+    phx::TapLoginStatus login_st;
+    const bool login_reported = phx::TapLoginStatusGet(&login_st);
+    bool open_url = false;
+    bool copy_url = false;
+    bool dismiss = false;
+    bool login_wake = false;
+    bool login_consumed = false;
+    {
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      login_consumed =
+          LoginCardPointerLocked(state_, login_st, login_reported, action, norm_x, norm_y,
+                                 &open_url, &copy_url, &dismiss, &login_wake);
+    }
+    const std::string target = login_st.complete_url.empty() ? login_st.url : login_st.complete_url;
+    if (copy_url) {
+      SetClipboardText(state_, target);
+      std::lock_guard<std::mutex> lock(state_->overlay_mu);
+      state_->login_copied_until_ns = MonoNs() + kLoginCopiedNs;
+      state_->overlay_dirty = true;
+      login_wake = true;
+    }
+    if (open_url) OpenLoginUrlInBrowser(target);
+    if (dismiss) std::fprintf(stderr, "[phx] overlay: login card dismissed by the player\n");
+    if (login_wake) WakeOverlay(state_);
+    if (login_consumed || open_url || copy_url || dismiss) return true;
+  }
 
   {
     std::lock_guard<std::mutex> lock(state_->overlay_mu);

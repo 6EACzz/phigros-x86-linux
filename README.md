@@ -1,6 +1,6 @@
 # phigros-x86-linux
 
-Phigros x86_64 Linux/Wayland 兼容层：ARM64 动态翻译 + Android 平台层模拟（host/ 平台与宿主、guest/ ARM64 客户机侧、engine/ 翻译引擎），约 14 万行手写 C/C++，含 Tab 启动器面板、延迟窗口缩放、TapTap 登录与构建脚本。
+Phigros x86_64 Linux/Wayland 兼容层：ARM64 动态翻译 + Android 平台层模拟（host/ 平台与宿主、guest/ ARM64 客户机侧、engine/ 翻译引擎），约 14 万行手写 C/C++，含 Tab 启动器面板、延迟窗口缩放、TapTap 登录卡片与构建脚本。
 
 ---
 
@@ -72,3 +72,8 @@ engine and the assets are not covered by this repository's licence.
   accuracy HUD readout).
 - `tools/drive.sh` is the scripted-input harness used to verify the game
   headlessly; it is a development tool, not part of the runtime.
+- When the game starts a TapTap login, `tools/tapsdk_helper.py` pushes the
+  device-code state over the `S` status line and the host draws the **login
+  card** over the game window: verification URL, code, countdown, a clipboard
+  copy button and a browser-open button, plus a close box. Dismissing it keeps
+  the login polling; the terminal banner still prints the code.
