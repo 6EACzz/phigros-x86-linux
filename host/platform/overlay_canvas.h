@@ -41,6 +41,10 @@ class Canvas {
   // without text rather than failing to start the game.
   bool Init(const char* font_path, std::string* why);
 
+  // Optional second face for short display strings (the accuracy readout).
+  // Failure is non-fatal: the display methods fall back to the primary font.
+  bool InitDisplayFont(const char* font_path, std::string* why);
+
   // Frees the font and the pixel buffer.
   void Shutdown();
 
@@ -91,6 +95,13 @@ class Canvas {
   // Ascent above the baseline for `size_px`, in pixels (positive).
   int Ascent(int size_px) const;
 
+  // Same text API using the optional display face, falling back to the
+  // primary face when it was not loaded.
+  int DrawDisplayText(int x, int y, const char* utf8, Rgba color, int size_px);
+  int MeasureDisplayText(const char* utf8, int size_px) const;
+  int DisplayLineHeight(int size_px) const;
+  int DisplayAscent(int size_px) const;
+
   int width() const { return w_; }
   int height() const { return h_; }
 
@@ -112,6 +123,15 @@ class Canvas {
   };
   const FontEntry* Font(int size_px) const;
   FontEntry* EnsureFont(int size_px);
+  const FontEntry* FontIn(bool display, int size_px) const;
+  FontEntry* EnsureFontIn(bool display, int size_px);
+  bool LoadFontFile(const char* font_path, std::vector<uint8_t>* file,
+                    std::vector<FontEntry>* fonts, bool* ready, int* face_count,
+                    std::string* why);
+  int MeasureTextIn(bool display, const char* utf8, int size_px) const;
+  int DrawTextIn(bool display, int x, int y, const char* utf8, Rgba color, int size_px);
+  int LineHeightIn(bool display, int size_px) const;
+  int AscentIn(bool display, int size_px) const;
   void BlendPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 
   std::vector<uint8_t> pixels_;
@@ -121,6 +141,9 @@ class Canvas {
   std::vector<uint8_t> font_file_;
   int face_count_ = 0;
   std::vector<FontEntry> fonts_;
+  bool display_font_ready_ = false;
+  std::vector<uint8_t> display_font_file_;
+  std::vector<FontEntry> display_fonts_;
 };
 
 }  // namespace platform

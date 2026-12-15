@@ -92,6 +92,11 @@ void SetActiveFlipMode(FlipMode mode);
 // Thread-safe active osu!std fun mode and A-Z / 0-9 evdev keybind helpers.
 bool ActiveOsuMode();
 void SetActiveOsuMode(bool enabled);
+// True only while osu! mode is enabled AND the game is in active gameplay
+// (in Level, playing, not paused).  Touch/pointer game input is suppressed
+// while this holds; pause screens and menus keep receiving touch input.
+bool OsuTouchBlocked();
+void SetOsuTouchBlocked(bool blocked);
 bool IsOsuBindableEvdevKey(int keycode);
 char OsuKeyLabelChar(int keycode);
 std::string OsuKeyName(int keycode);

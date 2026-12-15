@@ -971,7 +971,7 @@ void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t time, uint32_t bu
   }
 
   if (button != 0x110 /*BTN_LEFT*/ || cur_w == 0 || cur_h == 0) return;
-  if (phx::ActiveOsuMode()) {
+  if (phx::OsuTouchBlocked()) {
     if (state->window) {
       state->window->OverlayHandlePointer(state_value ? 0 : 1, x, y);
     }
@@ -1031,7 +1031,7 @@ void TouchDown(void* data, wl_touch*, uint32_t serial, uint32_t time,
   auto* state = static_cast<WindowState*>(data);
   (void)serial;
   (void)surface;
-  if (phx::ActiveOsuMode()) return;
+  if (phx::OsuTouchBlocked()) return;
   uint32_t w = 0, h = 0;
   ReadLogicalSize(state, &w, &h);
   if (w > 0 && h > 0) {
@@ -1053,7 +1053,7 @@ void TouchUp(void* data, wl_touch*, uint32_t serial, uint32_t time, int32_t id) 
     CommitPendingResize(state, "touch release");
   }
   if (it != state->touch_points.end()) state->touch_points.erase(it);
-  if (phx::ActiveOsuMode()) return;
+  if (phx::OsuTouchBlocked()) return;
   if (!state->input_callback) return;
   state->input_callback(1 /*up*/, x, y, id, int64_t(time) * 1000000ll);
 }
@@ -1061,7 +1061,7 @@ void TouchUp(void* data, wl_touch*, uint32_t serial, uint32_t time, int32_t id) 
 void TouchMotion(void* data, wl_touch*, uint32_t time, int32_t id, wl_fixed_t sx,
                  wl_fixed_t sy) {
   auto* state = static_cast<WindowState*>(data);
-  if (phx::ActiveOsuMode()) return;
+  if (phx::OsuTouchBlocked()) return;
   uint32_t w = 0, h = 0;
   ReadLogicalSize(state, &w, &h);
   if (w > 0 && h > 0) {
@@ -1634,6 +1634,7 @@ void ApplyPendingBufferScaleForSwap() {
 // PumpOverlayForSwap() sits next to the other swap-path hooks.
 namespace {
 std::string OverlayFontPath();
+std::string OverlayDisplayFontPath();
 void OverlayThreadMain(WindowState* state);
 }  // namespace
 
@@ -1996,15 +1997,17 @@ namespace {
 //
 // A missing font is not fatal -- the panel still opens, just without text -- so
 // the caller treats an empty result as "no text" rather than "no panel".
-std::string OverlayFontPath() {
-  if (const char* env = std::getenv("PHX_OVERLAY_FONT")) {
+std::string FindOverlayAsset(const char* env_name, const char* file_name) {
+  if (const char* env = std::getenv(env_name)) {
     if (*env && ::access(env, R_OK) == 0) return env;
   }
-  const char* kRel[] = {
-      "/host/platform/overlay_assets/NotoSansCJK-Regular.ttc",
-      "/../host/platform/overlay_assets/NotoSansCJK-Regular.ttc",
-      "/overlay_assets/NotoSansCJK-Regular.ttc",
-      "/../overlay_assets/NotoSansCJK-Regular.ttc",
+  const std::string asset = std::string("overlay_assets/") + file_name;
+  const std::string host_asset = std::string("host/platform/overlay_assets/") + file_name;
+  const std::string exe_rel[] = {
+      "/host/platform/overlay_assets/" + std::string(file_name),
+      "/../host/platform/overlay_assets/" + std::string(file_name),
+      "/overlay_assets/" + std::string(file_name),
+      "/../overlay_assets/" + std::string(file_name),
   };
   char exe[4096];
   const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -2014,17 +2017,24 @@ std::string OverlayFontPath() {
     const size_t slash = dir.find_last_of('/');
     if (slash != std::string::npos) {
       dir.resize(slash);
-      for (const char* rel : kRel) {
+      for (const std::string& rel : exe_rel) {
         const std::string p = dir + rel;
         if (::access(p.c_str(), R_OK) == 0) return p;
       }
     }
   }
-  for (const char* rel : {"host/platform/overlay_assets/NotoSansCJK-Regular.ttc",
-                          "overlay_assets/NotoSansCJK-Regular.ttc"}) {
-    if (::access(rel, R_OK) == 0) return rel;
+  for (const std::string& rel : {host_asset, asset}) {
+    if (::access(rel.c_str(), R_OK) == 0) return rel;
   }
   return std::string();
+}
+
+std::string OverlayFontPath() {
+  return FindOverlayAsset("PHX_OVERLAY_FONT", "NotoSansCJK-Regular.ttc");
+}
+
+std::string OverlayDisplayFontPath() {
+  return FindOverlayAsset("PHX_OVERLAY_DISPLAY_FONT", "Saira-Regular.ttf");
 }
 
 // The panel covers roughly the left third of the window, scaling cleanly with
@@ -2071,30 +2081,30 @@ struct MenuRow {
 };
 
 constexpr MenuRow kMainRows[] = {
-    {RowKind::kFlipMode, "画面与触控翻转", "Ctrl+Tab 切换 180° 转板 · 即时生效"},
-    {RowKind::kPerfInfo, "性能监视器", "PERF HUD · 帧率、页面与设备"},
-    {RowKind::kLogLevel, "日志级别", "LOG LEVEL · 运行日志"},
-    {RowKind::kRenderDevice, "渲染设备", "RENDERER · 下次启动生效"},
-    {RowKind::kLanguage, "游戏语言", "LANGUAGE · 下次启动生效"},
-    {RowKind::kMoreMenu, "更多", "准度显示 · Esc/重玩快捷键 · !?osu!?"},
-    {RowKind::kReset, "重启游戏", "Ctrl+Esc 长按 3s · 卡死可强制复位"},
+    {RowKind::kFlipMode, "翻转画面", "Ctrl+Tab 切换 180°"},
+    {RowKind::kPerfInfo, "性能信息", "帧率、窗口和渲染设备"},
+    {RowKind::kLogLevel, "日志级别", "运行时日志输出"},
+    {RowKind::kRenderDevice, "渲染设备", "下次启动生效"},
+    {RowKind::kLanguage, "游戏语言", "下次启动生效"},
+    {RowKind::kMoreMenu, "更多设置", "准度、按键与 osu! 模式"},
+    {RowKind::kReset, "重启游戏", "点击重启，卡住时按住 Ctrl+Esc"},
 };
 
 constexpr MenuRow kMoreRows[] = {
-    {RowKind::kBackToMain, "‹ 返回主菜单", "RETURN · 点击或按 ← 返回"},
-    {RowKind::kOsuMode, "!?osu!?", "禁用触控 · 鼠标追踪圆点 + 双键位"},
-    {RowKind::kShowAccuracy, "实时准度显示", "局内显示准度 (0.01%) · 可调位置与字号"},
-    {RowKind::kAccuracyX, "准度 X 位置", "右上角对齐 · 水平比例"},
-    {RowKind::kAccuracyY, "准度 Y 位置", "右上角对齐 · 垂直比例"},
-    {RowKind::kAccuracyFont, "准度字号", "720p 基准 · 随窗口等比缩放"},
-    {RowKind::kEscPause, "游戏中 Esc 暂停", "点按 Esc 暂停 · 长按 1s 后显退出条"},
-    {RowKind::kTildeRetry, "游戏内长按 ~ 重玩", "长按 ~ 0.75s 快捷重开当前谱面"},
-    {RowKind::kEscBack, "Esc 返回上一级", "常规菜单点按 Esc 返回 (非局内/收藏品)"},
+    {RowKind::kBackToMain, "返回", "回到主菜单"},
+    {RowKind::kShowAccuracy, "显示准度", "游戏中在右上角显示准度"},
+    {RowKind::kAccuracyX, "准度横向位置", "右上角对齐，水平比例"},
+    {RowKind::kAccuracyY, "准度纵向位置", "右上角对齐，垂直比例"},
+    {RowKind::kAccuracyFont, "准度字号", "720p 基准，随窗口缩放"},
+    {RowKind::kEscPause, "Esc 暂停", "游戏中按 Esc 暂停"},
+    {RowKind::kTildeRetry, "~ 重玩", "游戏中长按 ~ 0.75 秒重开"},
+    {RowKind::kEscBack, "Esc 返回", "菜单中按 Esc 返回上一级"},
+    {RowKind::kOsuMode, "osu! 模式", "鼠标定位，双键游玩；暂停时仍可触控"},
 };
 
 constexpr int kMainRowCount = static_cast<int>(sizeof(kMainRows) / sizeof(kMainRows[0]));
 constexpr int kMoreRowCount = static_cast<int>(sizeof(kMoreRows) / sizeof(kMoreRows[0]));
-constexpr int kOsuRowIndex = 1;  // Row 1 inside kMoreRows
+constexpr int kOsuRowIndex = kMoreRowCount - 1;  // osu row sits at the bottom of kMoreRows
 
 const MenuRow* RowsForPage(int page, int* count_out) {
   if (page == 1) {
@@ -2166,7 +2176,7 @@ PanelLayout LayoutFor(int cv_w, int cv_h, bool show_perf, int row_count) {
   l.s = std::clamp(static_cast<float>(cv_h) / 720.0f, 0.55f, 4.0f);
   const float s = l.s;
 
-  l.shadow_w = std::clamp(static_cast<int>(std::lround(12.0f * s)), 4, std::max(4, cv_w / 10));
+  l.shadow_w = 0;
   l.body_w = std::max(1, cv_w - l.shadow_w);
   l.pad = std::max(8, static_cast<int>(std::lround(20.0f * s)));
   l.row_w = std::max(1, l.body_w - 2 * l.pad);
@@ -2455,6 +2465,12 @@ bool ActivateRowLocked(WindowState* state, int index, int dir = 1) {
       phx::SetActiveOsuMode(cfg.osu_mode);
       if (state) {
         state->osu_dirty = true;
+        if (cfg.osu_mode && state->has_game_telemetry) {
+          const PhxGameTelemetry& t = state->game_telemetry;
+          phx::SetOsuTouchBlocked(t.in_level != 0 && t.is_playing != 0 && t.is_paused == 0);
+        } else {
+          phx::SetOsuTouchBlocked(false);
+        }
       }
       break;
     }
@@ -2683,6 +2699,13 @@ void HostWindow::OverlayInitOnce(const char* font_path) {
   if (!font_ok) {
     std::fprintf(stderr, "[phx] overlay: no text (%s)\n", font_why.c_str());
   }
+  const std::string display_path = OverlayDisplayFontPath();
+  std::string display_why;
+  if (display_path.empty() ||
+      !canvas->InitDisplayFont(display_path.c_str(), &display_why)) {
+    std::fprintf(stderr, "[phx] overlay: display font unavailable (%s)\n",
+                 display_why.empty() ? "not found" : display_why.c_str());
+  }
 
   auto vk = std::make_unique<platform::OverlayVulkan>();
   platform::OverlayVulkanDesc desc;
@@ -2841,10 +2864,9 @@ void DrawResizePreviewOnOverlay(WindowState* state) {
   const int pad = static_cast<int>(std::lround(24.0f * s));
   const int box_w = std::min(std::max(180, gw - 2 * pad), static_cast<int>(std::lround(420.0f * s)));
   const int box_h = static_cast<int>(std::lround((clamped ? 186.0f : 156.0f) * s));
-  cv.FillRoundedRect(pad, pad, box_w, box_h, static_cast<int>(std::lround(10.0f * s)),
-                     kRgba(10, 14, 22, 224));
-  cv.StrokeRoundedRect(pad, pad, box_w, box_h, static_cast<int>(std::lround(10.0f * s)),
-                       std::max(1, static_cast<int>(std::lround(1.5f * s))), kPanelEdgeSoft);
+  cv.FillRect(pad, pad, box_w, box_h, kRgba(10, 14, 22, 224));
+  cv.StrokeRect(pad, pad, box_w, box_h,
+                std::max(1, static_cast<int>(std::lround(1.5f * s))), kPanelEdgeSoft);
 
   const int ip = static_cast<int>(std::lround(16.0f * s));
   int y = pad + ip;
@@ -2854,7 +2876,7 @@ void DrawResizePreviewOnOverlay(WindowState* state) {
   const int f_body = static_cast<int>(std::lround(17.0f * s));
   const int f_dim = static_cast<int>(std::lround(14.0f * s));
 
-  std::snprintf(line, sizeof line, "调整窗口  RESIZE");
+  std::snprintf(line, sizeof line, "调整窗口");
   cv.DrawText(pad + ip, y + cv.Ascent(f_title), line, kTextAccent, f_title);
   y += cv.LineHeight(f_title) + static_cast<int>(std::lround(8.0f * s));
 
@@ -2872,10 +2894,10 @@ void DrawResizePreviewOnOverlay(WindowState* state) {
   y += cv.LineHeight(f_dim) + static_cast<int>(std::lround(6.0f * s));
 
   if (clamped) {
-    cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "比例已钳制 / aspect clamped", kWarn, f_dim);
+    cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "比例已限制", kWarn, f_dim);
     y += cv.LineHeight(f_dim) + static_cast<int>(std::lround(4.0f * s));
   }
-  cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "松手后生效 / applies on release", kTextDim, f_dim);
+  cv.DrawText(pad + ip, y + cv.Ascent(f_dim), "松开后生效", kTextDim, f_dim);
 }
 
 void DrawTextEllipsis(platform::Canvas& cv, int x, int y, int max_w, const char* utf8,
@@ -2954,17 +2976,13 @@ void DrawMenuOnOverlay(WindowState* state) {
   const int pad = lay.pad;
   const int body_w = lay.body_w;
 
-  // Clear full subsurface transparent so the right-side drop shadow blends cleanly.
   cv.Clear(kRgba(0, 0, 0, 0));
 
-  // Panel glass body + top luminous strip + right cyan border + right drop shadow.
+  // Flat rectangular panel: solid body, top accent strip, right border.
   cv.FillRect(0, 0, body_w, h, kPanelBody);
   cv.FillRect(0, 0, body_w, std::max(2, static_cast<int>(std::lround(3.0f * s))), kPanelEdge);
   const int edge_w = std::max(1, static_cast<int>(std::lround(2.0f * s)));
   cv.FillRect(body_w - edge_w, 0, edge_w, h, kPanelEdgeSoft);
-  if (lay.shadow_w > 0) {
-    cv.FillRectHGradient(body_w, 0, lay.shadow_w, h, kRgba(0, 0, 0, 120), kRgba(0, 0, 0, 0));
-  }
 
   // ---- Header ----
   const int f_brand = std::max(14, static_cast<int>(std::lround(26.0f * s)));
@@ -2988,8 +3006,8 @@ void DrawMenuOnOverlay(WindowState* state) {
   const int sb_x = brand_end_x + static_cast<int>(std::lround(12.0f * s));
   const int sb_y = pad + std::max(0, (cv.LineHeight(f_brand) - sb_h) / 2);
   if (sb_x + sb_w + static_cast<int>(std::lround(8.0f * s)) < lay.close_x) {
-    cv.FillRoundedRect(sb_x, sb_y, sb_w, sb_h, sb_h / 2, status_bg);
-    cv.FillCircle(sb_x + sb_pad_x + sb_dot, sb_y + sb_h / 2, sb_dot, status_fg);
+    cv.FillRect(sb_x, sb_y, sb_w, sb_h, status_bg);
+    cv.FillRect(sb_x + sb_pad_x, sb_y + (sb_h - sb_dot) / 2, sb_dot * 2, sb_dot * 2, status_fg);
     const int ty = sb_y + (sb_h - cv.LineHeight(f_badge)) / 2 + cv.Ascent(f_badge);
     cv.DrawText(sb_x + sb_pad_x + sb_dot * 2 + static_cast<int>(std::lround(6.0f * s)), ty,
                 status_text, status_fg, f_badge);
@@ -2998,16 +3016,15 @@ void DrawMenuOnOverlay(WindowState* state) {
   // Subtitle below brand.
   const int sub_y = pad + cv.LineHeight(f_brand) + static_cast<int>(std::lround(2.0f * s));
   cv.DrawText(pad, sub_y + cv.Ascent(f_sub),
-              page == 1 ? "LINUX 控制面板 · 更多功能" : "LINUX 启动器控制面板", kTextDim, f_sub);
+              page == 1 ? "更多设置" : "设置", kTextDim, f_sub);
 
   // Close [×] button in header top-right.
-  const int close_rad = std::max(4, static_cast<int>(std::lround(7.0f * s)));
   const Rgba close_bg = press_close ? kRgba(70, 90, 115, 255)
                                     : (hover_close ? kRgba(45, 62, 84, 255) : kRgba(24, 32, 46, 230));
-  cv.FillRoundedRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz, close_rad, close_bg);
-  cv.StrokeRoundedRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz, close_rad,
-                       std::max(1, static_cast<int>(std::lround(1.0f * s))),
-                       hover_close ? kPanelEdge : kCardBorderIdle);
+  cv.FillRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz, close_bg);
+  cv.StrokeRect(lay.close_x, lay.close_y, lay.close_sz, lay.close_sz,
+                std::max(1, static_cast<int>(std::lround(1.0f * s))),
+                hover_close ? kPanelEdge : kCardBorderIdle);
   const int f_close = std::max(12, static_cast<int>(std::lround(18.0f * s)));
   const int x_w = cv.MeasureText("×", f_close);
   cv.DrawText(lay.close_x + (lay.close_sz - x_w) / 2,
@@ -3015,13 +3032,11 @@ void DrawMenuOnOverlay(WindowState* state) {
                   static_cast<int>(std::lround(1.5f * s)),
               "×", hover_close ? kTextPrimary : kTextDim, f_close);
 
-  cv.FillRectHGradient(pad, lay.header_div_y, lay.row_w,
-                       std::max(1, static_cast<int>(std::lround(1.5f * s))), kPanelEdge,
-                       kRgba(56, 214, 240, 20));
+  cv.FillRect(pad, lay.header_div_y, lay.row_w,
+              std::max(1, static_cast<int>(std::lround(1.5f * s))), kCardBorderIdle);
 
   // ---- Menu Cards ----
   const int row_h = lay.row_h;
-  const int card_rad = std::max(5, static_cast<int>(std::lround(10.0f * s)));
   const int f_label = std::max(12, static_cast<int>(std::lround(18.0f * s)));
   const int f_row_sub = std::max(9, static_cast<int>(std::lround(12.5f * s)));
   const int f_pill = std::max(11, static_cast<int>(std::lround(15.0f * s)));
@@ -3045,20 +3060,19 @@ void DrawMenuOnOverlay(WindowState* state) {
       card_bg = is_reset ? kCardResetHover : kCardHover;
     }
 
-    cv.FillRoundedRect(pad, ry, lay.row_w, row_h, card_rad, card_bg);
+    cv.FillRect(pad, ry, lay.row_w, row_h, card_bg);
     const Rgba border_col =
         selected ? (is_reset ? kDanger : kPanelEdge)
                  : (hovered ? (is_reset ? kWarn : kPanelEdgeSoft) : kCardBorderIdle);
     const int border_t = std::max(1, static_cast<int>(std::lround((selected ? 1.8f : 1.0f) * s)));
-    cv.StrokeRoundedRect(pad, ry, lay.row_w, row_h, card_rad, border_t, border_col);
+    cv.StrokeRect(pad, ry, lay.row_w, row_h, border_t, border_col);
 
     // Left luminous accent bar on selected row.
     if (selected) {
       const int bar_w = std::max(3, static_cast<int>(std::lround(4.0f * s)));
       const int bar_pad = std::max(6, static_cast<int>(std::lround(10.0f * s)));
-      cv.FillRoundedRect(pad + std::max(2, static_cast<int>(std::lround(3.0f * s))), ry + bar_pad,
-                         bar_w, std::max(8, row_h - 2 * bar_pad), bar_w / 2,
-                         is_reset ? kDanger : kPanelEdge);
+      cv.FillRect(pad + std::max(2, static_cast<int>(std::lround(3.0f * s))), ry + bar_pad,
+                  bar_w, std::max(8, row_h - 2 * bar_pad), is_reset ? kDanger : kPanelEdge);
     }
 
     const int text_x = pad + static_cast<int>(std::lround(16.0f * s));
@@ -3078,17 +3092,17 @@ void DrawMenuOnOverlay(WindowState* state) {
       const OsuRowPills pills = ComputeOsuRowPills(lay, i);
       title_max_w = std::max(40, pills.left_edge - text_x - static_cast<int>(std::lround(8.0f * s)));
       if (osu_bind_slot == 1) {
-        dynamic_sub = "请按任意 A-Z / 0-9 绑定槽位 1 (Esc 取消)";
+        dynamic_sub = "按 A-Z 或 0-9 设置按键 1，Esc 取消";
         sub_color = kWarn;
       } else if (osu_bind_slot == 2) {
-        dynamic_sub = "请按任意 A-Z / 0-9 绑定槽位 2 (Esc 取消)";
+        dynamic_sub = "按 A-Z 或 0-9 设置按键 2，Esc 取消";
         sub_color = kWarn;
       } else {
         const std::string k1 = phx::OsuKeyName(cfg.osu_key1);
         const std::string k2 = phx::OsuKeyName(cfg.osu_key2);
         dynamic_sub = cfg.osu_mode
-                          ? ("已启用 · 屏蔽触控 · [" + k1 + "] / [" + k2 + "] 双键位")
-                          : ("屏蔽触控 · 鼠标圆点 + [" + k1 + "] / [" + k2 + "]");
+                          ? ("已开启，键位 " + k1 + " / " + k2)
+                          : ("键位 " + k1 + " / " + k2);
         if (cfg.osu_mode) sub_color = kRgba(255, 162, 208, 255);
       }
       sub_text = dynamic_sub.c_str();
@@ -3139,41 +3153,36 @@ void DrawMenuOnOverlay(WindowState* state) {
       cv.DrawText(sg.x + sg.w - vw, sg.value_top + cv.Ascent(f_val), val_buf,
                   active ? kTextAccent : kTextPrimary, f_val);
       const int track_y = sg.cy - sg.track_h / 2;
-      const int track_r = std::max(1, sg.track_h / 2);
-      cv.FillRoundedRect(sg.x, track_y, sg.w, sg.track_h, track_r, kRgba(40, 52, 70, 255));
+      cv.FillRect(sg.x, track_y, sg.w, sg.track_h, kRgba(40, 52, 70, 255));
       const int fill_w =
           std::max(0, static_cast<int>(std::lround(static_cast<float>(sg.w) * tn)));
       if (fill_w > 0) {
-        cv.FillRoundedRect(sg.x, track_y, fill_w, sg.track_h,
-                           std::max(1, std::min(track_r, fill_w / 2)), kRgba(34, 152, 180, 255));
+        cv.FillRect(sg.x, track_y, fill_w, sg.track_h, kRgba(34, 152, 180, 255));
       }
       const int thumb_cx = sg.x + static_cast<int>(std::lround(static_cast<float>(sg.w) * tn));
-      if (active) {
-        cv.FillCircle(thumb_cx, sg.cy, sg.thumb_r + 1, kRgba(56, 214, 240, 110));
-      }
-      cv.FillCircle(thumb_cx, sg.cy, sg.thumb_r, active ? kTextAccent : kTextPrimary);
+      cv.FillRect(thumb_cx - sg.thumb_r, sg.cy - sg.thumb_r, sg.thumb_r * 2, sg.thumb_r * 2,
+                  active ? kTextAccent : kTextPrimary);
     } else if (is_toggle_row(row.kind, &toggle_val)) {
       const int sw_w = std::max(34, static_cast<int>(std::lround(48.0f * s)));
       const int sw_h = std::max(18, static_cast<int>(std::lround(26.0f * s)));
       const int sw_x = pad + lay.row_w - right_pad - sw_w;
       const int sw_y = ry + (row_h - sw_h) / 2;
       const Rgba track = toggle_val ? kRgba(34, 152, 180, 255) : kRgba(44, 54, 70, 255);
-      cv.FillRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2, track);
-      cv.StrokeRoundedRect(sw_x, sw_y, sw_w, sw_h, sw_h / 2,
-                           std::max(1, static_cast<int>(std::lround(1.0f * s))),
-                           toggle_val ? kPanelEdge : kCardBorderIdle);
-      const int knob_r = std::max(6, (sw_h - static_cast<int>(std::lround(6.0f * s))) / 2);
-      const int knob_cx = toggle_val ? (sw_x + sw_w - sw_h / 2) : (sw_x + sw_h / 2);
-      cv.FillCircle(knob_cx, sw_y + sw_h / 2, knob_r,
-                    toggle_val ? kTextPrimary : kRgba(175, 188, 204, 255));
+      cv.FillRect(sw_x, sw_y, sw_w, sw_h, track);
+      cv.StrokeRect(sw_x, sw_y, sw_w, sw_h,
+                    std::max(1, static_cast<int>(std::lround(1.0f * s))),
+                    toggle_val ? kPanelEdge : kCardBorderIdle);
+      const int knob_w = sw_h - std::max(2, static_cast<int>(std::lround(6.0f * s)));
+      const int knob_x = toggle_val ? (sw_x + sw_w - knob_w - 2) : (sw_x + 2);
+      cv.FillRect(knob_x, sw_y + 2, knob_w, sw_h - 4,
+                  toggle_val ? kTextPrimary : kRgba(175, 188, 204, 255));
     } else if (row.kind == RowKind::kOsuMode) {
       const OsuRowPills pills = ComputeOsuRowPills(lay, i);
-      const int pill_rad = std::max(5, static_cast<int>(std::lround(7.0f * s)));
       const int stroke_w = std::max(1, static_cast<int>(std::lround(1.0f * s)));
       auto draw_mini_pill = [&](const OsuPillRect& pr, const std::string& label, Rgba bg, Rgba fg,
                                 Rgba bd) {
-        cv.FillRoundedRect(pr.x, pr.y, pr.w, pr.h, pill_rad, bg);
-        cv.StrokeRoundedRect(pr.x, pr.y, pr.w, pr.h, pill_rad, stroke_w, bd);
+        cv.FillRect(pr.x, pr.y, pr.w, pr.h, bg);
+        cv.StrokeRect(pr.x, pr.y, pr.w, pr.h, stroke_w, bd);
         const int tw = cv.MeasureText(label.c_str(), f_pill);
         cv.DrawText(pr.x + std::max(0, (pr.w - tw) / 2),
                     pr.y + (pr.h - cv.LineHeight(f_pill)) / 2 + cv.Ascent(f_pill),
@@ -3209,12 +3218,12 @@ void DrawMenuOnOverlay(WindowState* state) {
       switch (row.kind) {
         case RowKind::kFlipMode:
           if (cfg.flip_mode == phx::FlipMode::kRotate180) {
-            pill_text = "180° 转板";
+            pill_text = "180° 翻转";
             pill_bg = kRgba(22, 86, 108, 255);
             pill_fg = kTextPrimary;
             pill_border = kPanelEdge;
           } else {
-            pill_text = "关闭 OFF";
+            pill_text = "关闭";
             pill_fg = kTextDim;
           }
           break;
@@ -3265,10 +3274,9 @@ void DrawMenuOnOverlay(WindowState* state) {
       const int pill_w = tw + 2 * px_pad;
       const int pill_x = pad + lay.row_w - right_pad - pill_w;
       const int pill_y = ry + (row_h - pill_h) / 2;
-      const int pill_rad = std::max(5, static_cast<int>(std::lround(7.0f * s)));
-      cv.FillRoundedRect(pill_x, pill_y, pill_w, pill_h, pill_rad, pill_bg);
-      cv.StrokeRoundedRect(pill_x, pill_y, pill_w, pill_h, pill_rad,
-                           std::max(1, static_cast<int>(std::lround(1.0f * s))), pill_border);
+      cv.FillRect(pill_x, pill_y, pill_w, pill_h, pill_bg);
+      cv.StrokeRect(pill_x, pill_y, pill_w, pill_h,
+                    std::max(1, static_cast<int>(std::lround(1.0f * s))), pill_border);
       cv.DrawText(pill_x + px_pad,
                   pill_y + (pill_h - cv.LineHeight(f_pill)) / 2 + cv.Ascent(f_pill),
                   pill_text.c_str(), pill_fg, f_pill);
@@ -3279,9 +3287,9 @@ void DrawMenuOnOverlay(WindowState* state) {
   if (lay.show_perf_card) {
     const int py = lay.perf_y;
     const int ph = lay.perf_h;
-    cv.FillRoundedRect(pad, py, lay.row_w, ph, card_rad, kRgba(14, 19, 30, 228));
-    cv.StrokeRoundedRect(pad, py, lay.row_w, ph, card_rad,
-                         std::max(1, static_cast<int>(std::lround(1.0f * s))), kCardBorderIdle);
+    cv.FillRect(pad, py, lay.row_w, ph, kRgba(14, 19, 30, 228));
+    cv.StrokeRect(pad, py, lay.row_w, ph,
+                  std::max(1, static_cast<int>(std::lround(1.0f * s))), kCardBorderIdle);
 
     const int f_perf = std::max(10, static_cast<int>(std::lround(14.5f * s)));
     const int lh = cv.LineHeight(f_perf);
@@ -3298,14 +3306,14 @@ void DrawMenuOnOverlay(WindowState* state) {
 
     char buf1[160], buf2[160];
     if (stalled) {
-      std::snprintf(buf1, sizeof buf1, "帧率  已阻塞 (%.1fs)",
+      std::snprintf(buf1, sizeof buf1, "画面已卡住 %.1fs",
                     static_cast<double>(now_ns - last_swap) / 1e9);
       cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, kDanger, f_perf);
     } else if (fps > 0) {
-      std::snprintf(buf1, sizeof buf1, "帧率  %d FPS · %dms", fps, worst);
+      std::snprintf(buf1, sizeof buf1, "帧率  %d FPS   最慢 %dms", fps, worst);
       cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), buf1, fps < 50 ? kWarn : kOk, f_perf);
     } else {
-      cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), "帧率  等待首帧...", kTextDim, f_perf);
+      cv.DrawText(pad + p_pad_x, my + cv.Ascent(f_perf), "帧率  等待首帧", kTextDim, f_perf);
     }
     if (hz > 0) {
       std::snprintf(buf2, sizeof buf2, "刷新率  %d Hz", hz);
@@ -3351,7 +3359,7 @@ void DrawMenuOnOverlay(WindowState* state) {
   cv.FillRect(pad, lay.footer_y, lay.row_w, 1, kRgba(42, 54, 74, 180));
   const int fy = lay.footer_y + (h - lay.footer_y - cv.LineHeight(f_foot)) / 2 + cv.Ascent(f_foot);
   DrawTextEllipsis(cv, pad, fy, lay.row_w,
-                   "Ctrl+Tab 转板   长按Esc 3s 退出   Ctrl+Esc 3s 重启", kTextDim, f_foot);
+                   "Ctrl+Tab 翻转  Esc 退出  Ctrl+Esc 重启", kTextDim, f_foot);
 }
 
 constexpr int64_t kHoldDurationNs = 3000000000LL;       // 3.0 seconds
@@ -3478,12 +3486,12 @@ void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed
   cv.FillRect(x0, y0, accent_w, box_h,
               is_retry ? kRgba(56, 214, 240, 255) : kRgba(244, 63, 78, 255));
 
-  const char* title = is_retry ? "正在重玩当前谱面"
-                               : (is_restart ? "正在重启游戏" : "正在退出游戏");
+  const char* title = is_retry ? "重玩当前谱面"
+                               : (is_restart ? "重启游戏" : "退出游戏");
   const char* subtitle = is_retry
-      ? "继续按住 ~ 立即重玩 · 松开取消"
-      : (is_restart ? "继续按住 Ctrl+Esc 3 秒立即重启 · 松开取消"
-                    : "继续按住 Esc 3 秒退出 · 松开取消");
+      ? "按住 ~ 重玩，松开取消"
+      : (is_restart ? "按住 Ctrl+Esc 3 秒重启，松开取消"
+                    : "按住 Esc 3 秒退出，松开取消");
   const int64_t total_hold = is_retry ? kRetryHoldDurationNs : kHoldDurationNs;
   const int64_t show_delay = is_retry ? kRetryShowDelayNs : kHoldShowDelayNs;
   const double total_lin = std::clamp(
@@ -3523,10 +3531,8 @@ void DrawHoldHudOnOverlay(WindowState* state, HoldAction action, int64_t elapsed
   const double eased = 1.0 - std::pow(1.0 - bar_lin, 2.4);
   const int fill_w = std::clamp(static_cast<int>(std::lround(eased * card_w)), 0, card_w);
   if (fill_w > 0) {
-    cv.FillRectHGradient(
-        x0, bar_y, fill_w, bar_h,
-        is_retry ? kRgba(30, 165, 200, 255) : kRgba(208, 30, 44, 255),
-        is_retry ? kRgba(86, 224, 246, 255) : kRgba(255, 84, 92, 255));
+    cv.FillRect(x0, bar_y, fill_w, bar_h,
+                is_retry ? kRgba(56, 214, 240, 255) : kRgba(244, 63, 78, 255));
     const int tip_w = std::min(fill_w, std::max(2, static_cast<int>(std::lround(3.0f * s))));
     cv.FillRect(x0 + fill_w - tip_w, bar_y, tip_w, bar_h,
                 is_retry ? kRgba(210, 248, 255, 255) : kRgba(255, 180, 180, 255));
@@ -3563,11 +3569,11 @@ AccuracyHudLayout ComputeAccuracyHudLayout(const platform::Canvas& cv,
       std::clamp(static_cast<int>(std::lround(cfg.accuracy_x * (w / 1000.0f))), 0, w);
   int top_y = std::clamp(static_cast<int>(std::lround(cfg.accuracy_y * (h / 1000.0f))), 0, h);
 
-  const int tw = std::max(1, cv.MeasureText(acc_text, l.font_px));
-  const int lh = std::max(l.font_px, cv.LineHeight(l.font_px));
+  const int tw = std::max(1, cv.MeasureDisplayText(acc_text, l.font_px));
+  const int lh = std::max(l.font_px, cv.DisplayLineHeight(l.font_px));
   l.text_x = std::clamp(anchor_x - tw, 2, std::max(2, w - tw - 2));
   top_y = std::clamp(top_y, 2, std::max(2, h - lh - 2));
-  l.baseline_y = top_y + cv.Ascent(l.font_px);
+  l.baseline_y = top_y + cv.DisplayAscent(l.font_px);
 
   const int pad = std::max(3, static_cast<int>(std::lround(4.0f * s)));
   const int bx0 = std::max(0, l.text_x - pad);
@@ -3585,8 +3591,8 @@ void DrawAccuracyHudOnOverlay(platform::Canvas& cv, const AccuracyHudLayout& l,
                               const char* acc_text) {
   if (!acc_text || !acc_text[0] || l.bound_w <= 0) return;
   const int sh = std::max(1, static_cast<int>(std::lround(static_cast<float>(l.font_px) / 14.0f)));
-  cv.DrawText(l.text_x + sh, l.baseline_y + sh, acc_text, kRgba(6, 10, 16, 195), l.font_px);
-  cv.DrawText(l.text_x, l.baseline_y, acc_text, kRgba(238, 245, 255, 240), l.font_px);
+  cv.DrawDisplayText(l.text_x + sh, l.baseline_y + sh, acc_text, kRgba(6, 10, 16, 195), l.font_px);
+  cv.DrawDisplayText(l.text_x, l.baseline_y, acc_text, kRgba(238, 245, 255, 240), l.font_px);
 }
 
 struct OsuCursorLayout {
@@ -3753,7 +3759,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
              ((hold_action == HoldAction::kRetryLevel) ? kRetryShowDelayNs : kHoldShowDelayNs)) ||
         exiting_quit;
     const bool want_osu_fs = osu_mode && osu_inside && !open;
-    const bool want_acc_fs = show_accuracy && has_telemetry && telemetry.in_level && !open;
+    const bool want_acc_fs = show_accuracy && has_telemetry && telemetry.in_level;
     if (resize_pending) {
       want_w = state->pending_raw_width ? state->pending_raw_width : state->width;
       want_h = state->pending_raw_height ? state->pending_raw_height : state->height;
@@ -3790,7 +3796,7 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
   const bool show_hold_hud = (holding && hold_elapsed_ns >= hold_show_delay) || exiting_quit;
   const bool show_osu_cursor = osu_mode && osu_inside && !open && !resize_pending;
   const bool show_acc_hud =
-      show_accuracy && has_telemetry && telemetry.in_level && !open && !resize_pending;
+      show_accuracy && has_telemetry && telemetry.in_level && !resize_pending;
   int64_t next_target_ns = 0;
 
   if (holding && !show_hold_hud) {
@@ -3945,8 +3951,9 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       !open && !resize_pending && (show_hold_hud || show_osu_cursor || show_acc_hud);
   const std::string acc_text = show_acc_hud ? FormatAccuracyText(telemetry) : std::string();
   const bool acc_changed =
-      show_acc_hud && (acc_dirty || !state->fs_hud_cache_valid || state->acc_last_text != acc_text ||
-                       state->acc_prev_w == 0);
+      show_acc_hud &&
+      (acc_dirty || state->acc_last_text != acc_text ||
+       (!open && (!state->fs_hud_cache_valid || state->acc_prev_w == 0)));
   const bool vis_mismatch =
       fs_hud_mode &&
       ((show_hold_hud != (state->hud_prev_w > 0)) ||
@@ -4085,10 +4092,20 @@ void PumpOverlayOnThread(WindowState* state, bool* need_quick_retry, bool* want_
       } else if (open) {
         DrawMenuOnOverlay(state);
       }
+      if (show_acc_hud) {
+        const AccuracyHudLayout alay =
+            ComputeAccuracyHudLayout(*state->overlay_canvas, telemetry, acc_text.c_str());
+        DrawAccuracyHudOnOverlay(*state->overlay_canvas, alay, acc_text.c_str());
+      }
       if (show_hold_hud) {
         const HoldAction hud_act = holding ? hold_action : HoldAction::kQuit;
         const int64_t hud_el = holding ? hold_elapsed_ns : kHoldDurationNs;
         DrawHoldHudOnOverlay(state, hud_act, hud_el, !open && !resize_pending);
+      }
+      {
+        std::lock_guard<std::mutex> lock(state->overlay_mu);
+        state->acc_last_text = acc_text;
+        state->acc_dirty = false;
       }
       state->overlay_vk->MarkDirty();
     }
@@ -5150,12 +5167,14 @@ void HostGameTelemetry(uint64_t* x, Vec128*) {
       st->game_telemetry = snap;
       st->has_game_telemetry = true;
       const phx::Config& cfg = phx::GetConfig();
+      phx::SetOsuTouchBlocked(cfg.osu_mode && snap.in_level != 0 && snap.is_playing != 0 &&
+                              snap.is_paused == 0);
       if (st->overlay_ok) {
         if (st->overlay_open && cfg.show_perf && scene_changed) {
           st->overlay_dirty = true;
           wake = true;
         }
-        if (!st->overlay_open && cfg.show_accuracy && (level_changed || (snap.in_level && score_changed))) {
+        if (cfg.show_accuracy && (level_changed || (snap.in_level && score_changed))) {
           st->acc_dirty = true;
           wake = true;
         }
@@ -5232,4 +5251,3 @@ void* CurrentWaylandDisplay() {
 void RegisterWindowHostFns() { platform::RegisterWindowHostFns(); }
 
 }  // namespace phx
-

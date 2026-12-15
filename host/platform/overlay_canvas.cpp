@@ -404,6 +404,14 @@ void Canvas::Shutdown() {
         break;
       }
     }
+    if (!ours) {
+      for (const FontEntry& f : display_fonts_) {
+        if (f.face == it->first.face) {
+          ours = true;
+          break;
+        }
+      }
+    }
     if (ours) {
       it = cache.erase(it);
     } else {
@@ -414,10 +422,18 @@ void Canvas::Shutdown() {
     delete static_cast<stbtt_fontinfo*>(f.face);
     f.face = nullptr;
   }
+  for (FontEntry& f : display_fonts_) {
+    delete static_cast<stbtt_fontinfo*>(f.face);
+    f.face = nullptr;
+  }
   fonts_.clear();
   std::vector<FontEntry>().swap(fonts_);
   std::vector<uint8_t>().swap(font_file_);
+  display_fonts_.clear();
+  std::vector<FontEntry>().swap(display_fonts_);
+  std::vector<uint8_t>().swap(display_font_file_);
   font_ready_ = false;
+  display_font_ready_ = false;
   face_count_ = 0;
   std::vector<uint8_t>().swap(pixels_);
   w_ = 0;
@@ -425,12 +441,24 @@ void Canvas::Shutdown() {
 }
 
 bool Canvas::Init(const char* font_path, std::string* why) {
+  return LoadFontFile(font_path, &font_file_, &fonts_, &font_ready_, &face_count_, why);
+}
+
+bool Canvas::InitDisplayFont(const char* font_path, std::string* why) {
+  int face_count = 0;
+  return LoadFontFile(font_path, &display_font_file_, &display_fonts_,
+                      &display_font_ready_, &face_count, why);
+}
+
+bool Canvas::LoadFontFile(const char* font_path, std::vector<uint8_t>* file,
+                          std::vector<FontEntry>* fonts, bool* ready, int* face_count,
+                          std::string* why) {
   // Idempotent: drop any previous font state without touching the pixels.
-  for (FontEntry& f : fonts_) delete static_cast<stbtt_fontinfo*>(f.face);
-  fonts_.clear();
-  font_file_.clear();
-  font_ready_ = false;
-  face_count_ = 0;
+  for (FontEntry& f : *fonts) delete static_cast<stbtt_fontinfo*>(f.face);
+  fonts->clear();
+  file->clear();
+  *ready = false;
+  if (face_count) *face_count = 0;
 
   const auto fail = [why](const char* msg) {
     if (why) *why = msg;
@@ -447,41 +475,41 @@ bool Canvas::Init(const char* font_path, std::string* why) {
     if (static_cast<unsigned long long>(size) > (256ull << 20)) {
       return fail("font file is implausibly large");
     }
-    font_file_.resize(static_cast<size_t>(size));
+    file->resize(static_cast<size_t>(size));
     in.seekg(0, std::ios::beg);
-    in.read(reinterpret_cast<char*>(font_file_.data()), size);
+    in.read(reinterpret_cast<char*>(file->data()), size);
     if (!in) {
-      std::vector<uint8_t>().swap(font_file_);
+      std::vector<uint8_t>().swap(*file);
       return fail("short read while loading font");
     }
   } catch (const std::bad_alloc&) {
-    std::vector<uint8_t>().swap(font_file_);
+    std::vector<uint8_t>().swap(*file);
     return fail("out of memory loading font");
   }
 
   // A .ttc must resolve to a real face; a single .ttf/.otf sits at offset 0.
-  const int offset = FaceOffset(font_file_);
+  const int offset = FaceOffset(*file);
   if (offset < 0) {
-    std::vector<uint8_t>().swap(font_file_);
+    std::vector<uint8_t>().swap(*file);
     return fail("not a readable TrueType/OpenType face (bad, empty or truncated header)");
   }
-  if (IsCollection(font_file_)) {
-    const int n = stbtt_GetNumberOfFonts(font_file_.data());
-    face_count_ = n > 0 ? n : 0;
+  if (face_count && IsCollection(*file)) {
+    const int n = stbtt_GetNumberOfFonts(file->data());
+    *face_count = n > 0 ? n : 0;
   } else {
-    face_count_ = 1;
+    if (face_count) *face_count = 1;
   }
 
   // Verify the face parses before promising text; text calls stay no-ops until
   // this succeeds.
   stbtt_fontinfo probe;
-  if (!stbtt_InitFont(&probe, font_file_.data(), offset)) {
-    std::vector<uint8_t>().swap(font_file_);
-    face_count_ = 0;
+  if (!stbtt_InitFont(&probe, file->data(), offset)) {
+    std::vector<uint8_t>().swap(*file);
+    if (face_count) *face_count = 0;
     return fail("stbtt_InitFont rejected the face (not a TrueType/OpenType font?)");
   }
 
-  font_ready_ = true;
+  *ready = true;
   if (why) why->clear();
   return true;
 }
@@ -490,14 +518,21 @@ bool Canvas::Init(const char* font_path, std::string* why) {
 // Fonts
 // ---------------------------------------------------------------------------
 Canvas::FontEntry* Canvas::EnsureFont(int size_px) {
-  if (!font_ready_ || font_file_.empty()) return nullptr;
+  return EnsureFontIn(false, size_px);
+}
+
+Canvas::FontEntry* Canvas::EnsureFontIn(bool display, int size_px) {
+  const bool ready = display ? display_font_ready_ : font_ready_;
+  const std::vector<uint8_t>& font_file = display ? display_font_file_ : font_file_;
+  std::vector<FontEntry>& fonts = display ? display_fonts_ : fonts_;
+  if (!ready || font_file.empty()) return nullptr;
   const int px = ClampPx(size_px);
-  for (FontEntry& f : fonts_) {
+  for (FontEntry& f : fonts) {
     if (f.size_px == px) return &f;
   }
   // Reserve before allocating the face so a throwing push_back cannot leak it.
   try {
-    fonts_.reserve(fonts_.size() + 1);
+    fonts.reserve(fonts.size() + 1);
   } catch (const std::bad_alloc&) {
     return nullptr;
   }
@@ -505,7 +540,7 @@ Canvas::FontEntry* Canvas::EnsureFont(int size_px) {
   if (fi == nullptr) return nullptr;
 
   FontMetrics m;
-  if (!ComputeMetrics(font_file_, fi, px, &m)) {
+  if (!ComputeMetrics(font_file, fi, px, &m)) {
     delete fi;
     return nullptr;
   }
@@ -517,35 +552,45 @@ Canvas::FontEntry* Canvas::EnsureFont(int size_px) {
   entry.descent = m.descent;
   entry.line_gap = m.line_gap;
   try {
-    fonts_.push_back(entry);
+    fonts.push_back(entry);
   } catch (const std::bad_alloc&) {
     delete fi;
     return nullptr;
   }
-  return &fonts_.back();
+  return &fonts.back();
 }
 
 const Canvas::FontEntry* Canvas::Font(int size_px) const {
+  return FontIn(false, size_px);
+}
+
+const Canvas::FontEntry* Canvas::FontIn(bool display, int size_px) const {
+  const std::vector<FontEntry>& fonts = display ? display_fonts_ : fonts_;
   const int px = ClampPx(size_px);
-  for (const FontEntry& f : fonts_) {
+  for (const FontEntry& f : fonts) {
     if (f.size_px == px) return &f;
   }
   return nullptr;
 }
 
 int Canvas::LineHeight(int size_px) const {
+  return LineHeightIn(false, size_px);
+}
+
+int Canvas::LineHeightIn(bool display, int size_px) const {
   // Font() cannot create an entry, so measure a scratch copy when the size has
   // never been drawn (the member function is const; casting it away would be UB
   // on a genuinely const Canvas).
   stbtt_fontinfo fi;
   FontMetrics m;
   int ascent = 0, descent = 0, line_gap = 0;
-  const FontEntry* fe = Font(size_px);
+  const FontEntry* fe = FontIn(display, size_px);
+  const std::vector<uint8_t>& font_file = display ? display_font_file_ : font_file_;
   if (fe != nullptr) {
     ascent = fe->ascent;
     descent = fe->descent;
     line_gap = fe->line_gap;
-  } else if (ComputeMetrics(font_file_, &fi, ClampPx(size_px), &m)) {
+  } else if (ComputeMetrics(font_file, &fi, ClampPx(size_px), &m)) {
     ascent = m.ascent;
     descent = m.descent;
     line_gap = m.line_gap;
@@ -557,12 +602,27 @@ int Canvas::LineHeight(int size_px) const {
 }
 
 int Canvas::Ascent(int size_px) const {
+  return AscentIn(false, size_px);
+}
+
+int Canvas::AscentIn(bool display, int size_px) const {
   stbtt_fontinfo fi;
   FontMetrics m;
-  const FontEntry* fe = Font(size_px);
+  const FontEntry* fe = FontIn(display, size_px);
+  const std::vector<uint8_t>& font_file = display ? display_font_file_ : font_file_;
   if (fe != nullptr) return fe->ascent;
-  if (ComputeMetrics(font_file_, &fi, ClampPx(size_px), &m)) return m.ascent;
+  if (ComputeMetrics(font_file, &fi, ClampPx(size_px), &m)) return m.ascent;
   return 0;
+}
+
+int Canvas::DisplayLineHeight(int size_px) const {
+  if (!display_font_ready_ || display_font_file_.empty()) return LineHeight(size_px);
+  return LineHeightIn(true, size_px);
+}
+
+int Canvas::DisplayAscent(int size_px) const {
+  if (!display_font_ready_ || display_font_file_.empty()) return Ascent(size_px);
+  return AscentIn(true, size_px);
 }
 
 // ---------------------------------------------------------------------------
@@ -897,12 +957,25 @@ void Canvas::HLine(int x, int y, int w, Rgba color) {
 // Text
 // ---------------------------------------------------------------------------
 int Canvas::DrawText(int x, int y, const char* utf8, Rgba color, int size_px) {
+  return DrawTextIn(false, x, y, utf8, color, size_px);
+}
+
+int Canvas::DrawDisplayText(int x, int y, const char* utf8, Rgba color, int size_px) {
+  if (!display_font_ready_ || display_font_file_.empty()) {
+    return DrawText(x, y, utf8, color, size_px);
+  }
+  return DrawTextIn(true, x, y, utf8, color, size_px);
+}
+
+int Canvas::DrawTextIn(bool display, int x, int y, const char* utf8, Rgba color,
+                       int size_px) {
+  const bool ready = display ? display_font_ready_ : font_ready_;
   // No font, no text: the caller renders the menu without labels instead.
-  if (!font_ready_ || utf8 == nullptr || *utf8 == '\0') return x;
+  if (!ready || utf8 == nullptr || *utf8 == '\0') return x;
   // A zero-size canvas has nowhere to put pixels, so a draw is a no-op and the
   // pen does not advance; MeasureText returns 0 to match (see below).
   if (w_ <= 0 || h_ <= 0) return x;
-  FontEntry* fe = EnsureFont(size_px);
+  FontEntry* fe = EnsureFontIn(display, size_px);
   if (fe == nullptr || fe->face == nullptr) return x;
 
   const uint8_t r = Channel(color, 24);
@@ -969,14 +1042,27 @@ int Canvas::DrawText(int x, int y, const char* utf8, Rgba color, int size_px) {
 }
 
 int Canvas::MeasureText(const char* utf8, int size_px) const {
-  if (!font_ready_ || utf8 == nullptr || *utf8 == '\0') return 0;
+  return MeasureTextIn(false, utf8, size_px);
+}
+
+int Canvas::MeasureDisplayText(const char* utf8, int size_px) const {
+  if (!display_font_ready_ || display_font_file_.empty()) {
+    return MeasureText(utf8, size_px);
+  }
+  return MeasureTextIn(true, utf8, size_px);
+}
+
+int Canvas::MeasureTextIn(bool display, const char* utf8, int size_px) const {
+  const bool ready = display ? display_font_ready_ : font_ready_;
+  const std::vector<uint8_t>& font_file = display ? display_font_file_ : font_file_;
+  if (!ready || utf8 == nullptr || *utf8 == '\0') return 0;
   // Matches DrawText's zero-size no-op, so "draw advances exactly MeasureText"
   // stays true on a degenerate canvas as well.
   if (w_ <= 0 || h_ <= 0) return 0;
 
   stbtt_fontinfo fi;
   FontMetrics m;
-  const FontEntry* fe = Font(size_px);
+  const FontEntry* fe = FontIn(display, size_px);
   const void* face = nullptr;
   float scale = 0.0f;
   int px = 0;
@@ -986,7 +1072,7 @@ int Canvas::MeasureText(const char* utf8, int size_px) const {
     px = fe->size_px;
   } else {
     px = ClampPx(size_px);
-    if (!ComputeMetrics(font_file_, &fi, px, &m)) return 0;
+    if (!ComputeMetrics(font_file, &fi, px, &m)) return 0;
     face = &fi;
     scale = m.scale;
   }

@@ -291,6 +291,7 @@ const char* RenderDeviceName(RenderDevice device) {
 namespace {
 std::atomic<int> g_active_flip_mode{0};
 std::atomic<bool> g_active_osu_mode{false};
+std::atomic<bool> g_osu_touch_blocked{false};
 
 struct OsuKeyMapping {
   int evdev_code;
@@ -326,6 +327,17 @@ bool ActiveOsuMode() {
 
 void SetActiveOsuMode(bool enabled) {
   g_active_osu_mode.store(enabled, std::memory_order_release);
+  if (!enabled) {
+    g_osu_touch_blocked.store(false, std::memory_order_release);
+  }
+}
+
+bool OsuTouchBlocked() {
+  return g_osu_touch_blocked.load(std::memory_order_acquire);
+}
+
+void SetOsuTouchBlocked(bool blocked) {
+  g_osu_touch_blocked.store(blocked, std::memory_order_release);
 }
 
 bool IsOsuBindableEvdevKey(int keycode) {

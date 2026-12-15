@@ -620,7 +620,7 @@ void HandleEvdevEvent(EvdevDevice* device, const struct input_event& ev) {
       out.y = device->committed_y;
       out.action = down_edge ? kActionDown : (up_edge ? kActionUp : kActionMove);
       out.pointer_id = device->slot;
-      if (!phx::ActiveOsuMode()) {
+      if (!phx::OsuTouchBlocked()) {
         DeliverToGameOrPanel(out);
       }
     }
