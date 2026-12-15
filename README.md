@@ -68,6 +68,7 @@ engine and the assets are not covered by this repository's licence.
 - `host/platform/third_party/` vendors the Khronos Vulkan headers, the Wayland
   protocol headers, `stb_truetype` (public domain) and `third_party/zlib`'s
   two public headers. `host/platform/overlay_assets/` holds the OFL Noto Sans
-  CJK font via Git LFS.
+  CJK font via Git LFS, plus `Saira-Regular.ttf` (an OFL display face for the
+  accuracy HUD readout).
 - `tools/drive.sh` is the scripted-input harness used to verify the game
   headlessly; it is a development tool, not part of the runtime.
