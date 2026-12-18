@@ -1,6 +1,11 @@
 # phigros-linux status
 
-Updated: 2026-12-04 (session in progress)
+Updated: 2026-12-18 (baseline upgraded to Phigros 4.2.0)
+
+> 2026-12-18: 基线已升级到 Phigros 4.2.0（base.apk、assets、Addressables catalog、
+> libmain/libunity/libil2cpp/libnativeaudioe7/libtapsdkcore、global-metadata 均已更新；
+> libunity 代码段与 4.0.1.2 完全相同，libil2cpp 无活动硬编码偏移依赖）。
+> 下方 2026-12-04 的记录保留为历史。
 
 ## What this is
 A from-scratch x86_64 Linux host that runs the *unmodified Android arm64* Phigros

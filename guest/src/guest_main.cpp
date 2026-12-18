@@ -236,7 +236,7 @@ int main(int argc, char **argv) {
                "[guest]   PHX_ASSET_ROOT=%s\n"
                "[guest]   PHX_ASSET_CACHE=%s/rea-apk-assets\n"
                "[guest]   PHX_PREFS_ROOT=%s/rea-jprefs\n"
-               "[guest]   PHX_IL2CPP_DATA_DIR=%s/rea/4.1.0.1-apk-v1\n",
+               "[guest]   PHX_IL2CPP_DATA_DIR=%s/rea/4.2.0-apk-v1\n",
                assets.c_str(), cache.c_str(), filesDir.c_str(), filesDir.c_str());
 
   if (checkOnly) {

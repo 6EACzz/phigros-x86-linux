@@ -1,4 +1,4 @@
-# Undefined symbols of the Phigros 4.0.1.2 arm64 game libraries
+# Undefined symbols of the Phigros 4.2.0 arm64 game libraries
 # (union across libunity/libmain/libil2cpp/libnativeaudioe7/libtapsdkcore)
 total unique: 515
 

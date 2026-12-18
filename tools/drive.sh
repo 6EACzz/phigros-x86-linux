@@ -80,7 +80,7 @@ fi
 export PHX_ASSET_ROOT=/data/assets
 export PHX_ASSET_CACHE=/data/data/com.PigeonGames.Phigros/cache/rea-apk-assets
 export PHX_PREFS_ROOT=/data/data/com.PigeonGames.Phigros/files/rea-jprefs
-export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.1.0.1-apk-v1
+export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.2.0-apk-v1
 export PHX_INPUT_SOCKET="unix:$sock"
 
 # In the dev tree the host binary is build-host/phx-run; in the shipped bundle it

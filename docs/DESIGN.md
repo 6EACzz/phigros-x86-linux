@@ -43,7 +43,7 @@ buffer at/below 256 frames.
   Android integration).
 * `../ha-adapter/` — the HarmonyOS Phigros adapter (jni_emu.cpp etc.), the
   source of the fake-JNI platform layer that we port to the guest.
-* APK: `/static/Dev/Temp/xapk-extract-20261116/Phigros_4.0.1.2_universal-signed.apk`.
+* APK: `upgrade-20261218/xapk-4.2.0/` (Phigros 4.2.0 split APKs, base `com.PigeonGames.Phigros.apk`).
 
 ## Layout
 

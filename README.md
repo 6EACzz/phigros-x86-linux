@@ -59,7 +59,7 @@ configure without them, and the host falls back to whichever one is present.
 ## Runtime inputs you must supply yourself
 
 The tree deliberately contains **no game data**. To run it you need your own
-copy of the Phigros Android APK (4.0.1.2 was used here) plus its Addressables
+copy of the Phigros Android APK (4.2.0 was used here) plus its Addressables
 bundles, staged the way `tools/stage_runtime.sh` expects. The game, the Unity
 engine and the assets are not covered by this repository's licence.
 

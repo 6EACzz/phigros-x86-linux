@@ -15,7 +15,7 @@ export WAYLAND_DISPLAY=wayland-1
 export PHX_ASSET_ROOT=/data/assets
 export PHX_ASSET_CACHE=/data/data/com.PigeonGames.Phigros/cache/rea-apk-assets
 export PHX_PREFS_ROOT=/data/data/com.PigeonGames.Phigros/files/rea-jprefs
-export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.1.0.1-apk-v1
+export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.2.0-apk-v1
 "$here/build-full/phx-run" --sysroot "$here/runtime/sysroot" --data "$here/runtime/data" \
   --arena-size "${ARENA_MB:-65536}" "$bin" >"$here/.meter-run.log" 2>&1 &
 run_pid=$!

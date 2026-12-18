@@ -13,7 +13,7 @@ export WAYLAND_DISPLAY=wayland-1
 export PHX_ASSET_ROOT=/data/assets
 export PHX_ASSET_CACHE=/data/data/com.PigeonGames.Phigros/cache/rea-apk-assets
 export PHX_PREFS_ROOT=/data/data/com.PigeonGames.Phigros/files/rea-jprefs
-export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.1.0.1-apk-v1
+export PHX_IL2CPP_DATA_DIR=/data/data/com.PigeonGames.Phigros/files/rea/4.2.0-apk-v1
 cd "$here"
 timeout "$secs" gdb -batch \
   -ex "set pagination off" \

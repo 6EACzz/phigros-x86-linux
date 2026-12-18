@@ -41,7 +41,7 @@ namespace {
  * rest of the path keeps the engine version so a new engine never reuses the
  * previous metadata.
  */
-const char *kDefaultPreparedRoot = "/data/storage/el2/base/files/rea/4.1.0.1-apk-v1";
+const char *kDefaultPreparedRoot = "/data/storage/el2/base/files/rea/4.2.0-apk-v1";
 const std::string &PreparedDir()
 {
     static const std::string value = phx_support::Env(PHX_ENV_IL2CPP_DIR, kDefaultPreparedRoot);

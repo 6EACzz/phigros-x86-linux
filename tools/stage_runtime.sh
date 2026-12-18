@@ -6,14 +6,12 @@
 #   vendor/game/lib/arm64-v8a the game's own .so files
 #   guest/proxy/out           our Android-framework proxies (libEGL, libandroid, ...)
 #
-# The game libraries are installed into /system/lib64/arm64 so that both the
-# game's DT_NEEDED entries and an absolute/plain dlopen("libmain.so") resolve
-# inside the default linker namespace (ld.config.arm64.txt only permits
-# /system/${LIB}/arm64 paths).
+# The game libraries are installed into /system/lib64 (where the loader and
+# the guest's PHX path mapping actually resolve them).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SYS="$ROOT/runtime/sysroot"
-LIBDIR="$SYS/system/lib64/arm64"
+LIBDIR="$SYS/system/lib64"
 GAMELIB="$ROOT/../vendor/game/lib/arm64-v8a"
 PROXY="${PHX_PROXY_DIR:-$ROOT/guest/proxy/out}"
 

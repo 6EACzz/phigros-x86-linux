@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
       {"PHX_ASSET_ROOT", "/data/assets"},
       {"PHX_ASSET_CACHE", "/data/data/com.PigeonGames.Phigros/cache/rea-apk-assets"},
       {"PHX_PREFS_ROOT", "/data/data/com.PigeonGames.Phigros/files/rea-jprefs"},
-      {"PHX_IL2CPP_DATA_DIR", "/data/data/com.PigeonGames.Phigros/files/rea/4.1.0.1-apk-v1"},
+      {"PHX_IL2CPP_DATA_DIR", "/data/data/com.PigeonGames.Phigros/files/rea/4.2.0-apk-v1"},
   };
   for (const EnvDefault& e : kEnvDefaults) {
     if (!std::getenv(e.name)) ::setenv(e.name, e.value, 0);
